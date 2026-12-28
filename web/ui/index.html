@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>Hexad</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2l12 7v14l-12 7L4 23V9z' fill='%231d4e89'/%3E%3Cpath d='M16 9l6 3.500v7L16 23l-6-3.500v-7z' fill='%23fff'/%3E%3C/svg%3E">
+<style>{{STYLE}}</style>
+</head>
+<body>
+<div id="app"><p class="boot" id="boot">Starting…</p></div>
+<noscript><p class="boot">Hexad does its encryption in this page and needs JavaScript.</p></noscript>
+<script type="text/plain" id="worker-source">{{WORKER}}</script>
+<script type="text/plain" id="engine">{{WASM}}</script>
+<script>{{APP}}</script>
+</body>
+</html>

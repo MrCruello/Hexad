@@ -58,6 +58,10 @@ class EngineTest {
         for (OpenPGPKey.OpenPGPSecretKey k : a.secret(alice.fingerprint()).getSecretKeys().values()) {
             assertEquals(S2K.ARGON_2, k.getPGPSecretKey().getS2K().getType());
             assertEquals(SecretKeyPacket.USAGE_AEAD, k.getPGPSecretKey().getS2KUsage());
+            // Nothing but the key and the 16-byte tag: a stray checksum makes other programs refuse the key.
+            int plain = ((org.bouncycastle.bcpg.BCPGObject) k.unlock(PASS.clone()).getKeyPair().getPrivateKey()
+                .getPrivateKeyDataPacket()).getEncoded().length;
+            assertEquals(plain + 16, secretPacket(k).getSecretKeyData().length);
         }
         b.importKeys(in(a.exportPublic(alice.fingerprint())));
         assertEquals(p.postQuantum, eb.assess(List.of(alice.fingerprint()), false).postQuantum());
@@ -229,5 +233,15 @@ class EngineTest {
         assertThrows(HexadException.class, () -> ea.verifyCleartext(
             c.replaceFirst("MESSAGE-----\n", "MESSAGE-----\nPay Mallory 100\n")));
         assertEquals("hello", ea.verifyCleartext("Pay Mallory\n" + c + "\nmore").text());
+    }
+
+    @Test void deceptiveNamesAreMadeVisible() throws Exception {
+        assertEquals("Alice\uFFFDgro.elpmaxe\uFFFD\uFFFD",
+            a.generate(KeyProfile.CURVE25519, "Alice\u202Egro.elpmaxe\n\u200B", null, null).name());
+    }
+
+    private static SecretKeyPacket secretPacket(OpenPGPKey.OpenPGPSecretKey k) throws Exception {
+        return (SecretKeyPacket) new org.bouncycastle.bcpg.BCPGInputStream(in(k.getPGPSecretKey().getEncoded()))
+            .readPacket();
     }
 }

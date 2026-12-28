@@ -170,4 +170,17 @@ final class Pgp {
         }
         return out;
     }
+
+    /** Names come from strangers. Control and text-direction characters could make one look like another. */
+    static String displaySafe(String s) {
+        if (s == null) return null;
+        StringBuilder sb = new StringBuilder(s.length());
+        s.codePoints().forEach(c -> {
+            int t = Character.getType(c);
+            boolean bad = t == Character.CONTROL || t == Character.FORMAT || t == Character.LINE_SEPARATOR
+                || t == Character.PARAGRAPH_SEPARATOR || t == Character.SURROGATE;
+            sb.appendCodePoint(bad ? 0xFFFD : c);
+        });
+        return sb.toString();
+    }
 }

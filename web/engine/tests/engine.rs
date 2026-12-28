@@ -246,6 +246,11 @@ fn stolen_signing_subkey_is_not_accepted() {
         stolen.signatures = vec![b];
         let mut cert: SignedPublicKey = m.to_public_key();
         cert.public_subkeys = vec![stolen.clone()];
+        if let Ok(dir) = std::env::var("HEXAD_WRITE_FIXTURES") {
+            let name = if back { "foreign-back-signature" } else { "no-back-signature" };
+            std::fs::write(format!("{dir}/{name}.asc"), cert.to_armored_string(ArmorOptions::default()).unwrap()).unwrap();
+            std::fs::write(format!("{dir}/{name}.sig"), &sig).unwrap();
+        }
         let mut victim = Keyring::default();
         let i = victim.import(cert.to_armored_string(ArmorOptions::default()).unwrap().as_bytes()).unwrap().remove(0);
         assert!(!i.subkeys.iter().any(|s| s.signs), "{i:?}");
@@ -291,4 +296,11 @@ fn text_around_armor_is_ignored() {
         assert_eq!(a.decrypt(t.as_bytes(), "", "").unwrap().0, b"hi");
     }
     assert!(a.decrypt(&m.as_bytes()[..m.len() - 40], "", "").is_err());
+}
+
+#[test]
+fn deceptive_names_are_made_visible() {
+    let mut a = Keyring::default();
+    let k = a.generate("curve25519", "Alice\u{202e}gro.elpmaxe\n\u{200b}", "", None).unwrap();
+    assert_eq!(k.name(), "Alice\u{fffd}gro.elpmaxe\u{fffd}\u{fffd}");
 }

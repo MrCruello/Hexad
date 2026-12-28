@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Set;
 
 import org.bouncycastle.bcpg.AEADAlgorithmTags;
+import org.bouncycastle.bcpg.AEADEncDataPacket;
 import org.bouncycastle.bcpg.HashAlgorithmTags;
 import org.bouncycastle.bcpg.KeyIdentifier;
 import org.bouncycastle.bcpg.SymmetricEncIntegrityPacket;
@@ -59,6 +60,9 @@ public final class Engine {
     private static final int BUF = 1 << 16;
     private static final int MAX_DEPTH = 16;
     private static final long CLOCK_SKEW_MS = 5 * 60_000L;
+
+    /** The most a compressed message may expand to. */
+    long maxPlain = Pgp.MAX_DECOMPRESSED;
 
     private final Keyring ring;
 
@@ -375,7 +379,7 @@ public final class Engine {
                 plain.close();
             } else if (o instanceof PGPCompressedData) {
                 body = true;
-                InputStream d = ((PGPCompressedData) o).getDataStream(Pgp.MAX_DECOMPRESSED);
+                InputStream d = ((PGPCompressedData) o).getDataStream(maxPlain);
                 walk(Pgp.IMPL.pgpObjectFactory(d), out, w, keyPass, password, depth + 1);
                 drain(d);
             } else if (o instanceof PGPLiteralData) {
@@ -390,7 +394,7 @@ public final class Engine {
     }
 
     private void literal(PGPLiteralData lit, OutputStream out, Walk w) throws IOException, PGPException {
-        w.fileName = lit.getFileName();
+        w.fileName = Pgp.displaySafe(lit.getFileName());
         for (PGPOnePassSignature s : w.ops) {
             Signer k = find(List.of(s.getKeyIdentifier()));
             w.opsKeys.add(k);
@@ -414,7 +418,9 @@ public final class Engine {
 
     private InputStream open(PGPEncryptedDataList list, Walk w, char[] keyPass, char[] password)
         throws PGPException, HexadException, IOException {
-        if (!list.isIntegrityProtected()) {
+        // GnuPG's own OCB packet (type 20) is authenticated too, although RFC 9580 does not define it.
+        boolean gnupgAead = list.extractSessionKeyEncryptedData().getEncData() instanceof AEADEncDataPacket;
+        if (!list.isIntegrityProtected() && !gnupgAead) {
             throw new HexadException(HexadException.Kind.UNSUPPORTED,
                 "This message has no protection against tampering, so Hexad will not open it.");
         }
@@ -471,7 +477,8 @@ public final class Engine {
         PGPSessionKeyEncryptedData enc = list.extractSessionKeyEncryptedData(fromPassword);
         try {
             InputStream in = enc.getDataStream(Pgp.IMPL.sessionKeyDataDecryptorFactory(session));
-            w.cipher = Algorithms.cipher(cipherOf(enc, session)) + (enc.isAEAD() ? " with AEAD (SEIPD v2)" : " (SEIPD v1)");
+            w.cipher = Algorithms.cipher(cipherOf(enc, session)) + (gnupgAead ? " with AEAD (GnuPG OCB)"
+                : enc.isAEAD() ? " with AEAD (SEIPD v2)" : " (SEIPD v1)");
             w.postQuantum = allPq;
             return new IntegrityProtectedInputStream(in, enc);
         } catch (PGPException | RuntimeException e) {

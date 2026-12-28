@@ -70,6 +70,16 @@ impl KeyInfo {
     }
 }
 
+/// Names come from strangers. Control and text-direction characters could make one look like another.
+pub fn display_safe(s: &str) -> String {
+    let bad = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    s.chars().map(|c| if bad(c) { '\u{fffd}' } else { c }).collect()
+}
+
 pub fn hex(f: &Fingerprint) -> String {
     f.as_bytes().iter().map(|b| format!("{b:02X}")).collect()
 }
@@ -130,7 +140,7 @@ impl Key {
             .iter()
             .filter_map(|u| {
                 let sig = policy::user_id_sig(k, u, now)?;
-                Some((sig.is_primary(), String::from_utf8_lossy(u.id.id()).into_owned()))
+                Some((sig.is_primary(), display_safe(&String::from_utf8_lossy(u.id.id()))))
             })
             .collect();
         user_ids.sort_by_key(|(primary, _)| !primary);

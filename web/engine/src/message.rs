@@ -4,7 +4,8 @@ use std::io::{Cursor, Read};
 
 use pgp::{
     composed::{
-        Deserializable, DetachedSignature, Edata, Esk, Message, MessageBuilder, PlainSessionKey,
+        DecryptionOptions, Deserializable, DetachedSignature, Edata, Esk, Message, MessageBuilder, PlainSessionKey,
+        TheRing,
         decrypt_session_key_with_password,
     },
     crypto::{
@@ -446,7 +447,7 @@ impl Keyring {
         };
         w.out.file_name = literal
             .map_err(broken)?
-            .map(|h| String::from_utf8_lossy(h.file_name()).into_owned())
+            .map(|h| keys::display_safe(&String::from_utf8_lossy(h.file_name())))
             .filter(|n| !n.is_empty());
         if let Message::Signed { reader, .. } = &msg {
             for i in 0..reader.num_signatures().map_err(broken)? {
@@ -467,11 +468,13 @@ impl Keyring {
     fn open<'a>(&self, msg: Message<'a>, w: &mut Walk, key_pass: &str, password: &str) -> Res<Message<'a>> {
         let Message::Encrypted { esk, edata, .. } = &msg else { unreachable!("caller checked") };
         let config = match edata {
-            Edata::SymEncryptedProtectedData { reader } => match reader.config() {
-                ProtectedDataConfig::Seipd(c) => c.clone(),
-                _ => return unprotected(),
-            },
-            _ => return unprotected(),
+            Edata::SymEncryptedProtectedData { reader } | Edata::GnupgAeadData { reader } => reader.config().clone(),
+            _ => {
+                return fail(
+                    Kind::Unsupported,
+                    "This message has no protection against tampering, so Hexad will not open it.",
+                );
+            }
         };
         let mut all_pq = !esk.is_empty();
         let mut any_pw = false;
@@ -533,14 +536,21 @@ impl Keyring {
         w.out.encrypted = true;
         w.out.post_quantum_encryption = all_pq;
         w.out.cipher = Some(match &config {
-            SymEncryptedProtectedDataConfig::V1 => {
+            ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V1) => {
                 format!("{} (SEIPD v1)", session.sym_algorithm().map_or("unknown cipher".into(), cipher_name))
             }
-            SymEncryptedProtectedDataConfig::V2 { sym_alg, .. } => {
+            ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V2 { sym_alg, .. }) => {
                 format!("{} with AEAD (SEIPD v2)", cipher_name(*sym_alg))
             }
+            // GnuPG's own packet (type 20) is authenticated too, although RFC 9580 does not define it.
+            ProtectedDataConfig::GnupgAead(c) => format!("{} with AEAD (GnuPG OCB)", cipher_name(c.sym_alg)),
         });
-        msg.decrypt_with_session_key(session).map_err(|e| wrong_password_or(w, e))
+        let ring = TheRing {
+            session_keys: vec![session],
+            decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
+            ..Default::default()
+        };
+        msg.decrypt_the_ring(ring, true).map(|(m, _)| m).map_err(|e| wrong_password_or(w, e))
     }
 
     // ---- signature checking --------------------------------------------------------------------------------
@@ -651,10 +661,6 @@ impl Keyring {
 
 fn nested<T>() -> Res<T> {
     fail(Kind::Unsupported, "This message nests encryption or signatures in a way Hexad does not support.")
-}
-
-fn unprotected<T>() -> Res<T> {
-    fail(Kind::Unsupported, "This message has no protection against tampering, so Hexad will not open it.")
 }
 
 fn wrong_password() -> Fail {

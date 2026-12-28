@@ -111,4 +111,35 @@ class VectorTest {
         assertEquals(HexadException.Kind.BAD_PASSPHRASE, x.kind);
         assertNotNull(e.signCleartext("x", k.fingerprint(), "correct horse battery staple".toCharArray()));
     }
+
+    /** Mallory bound Alice's signing subkey to her own certificate; Alice's signature must not become Mallory's. */
+    @ParameterizedTest
+    @ValueSource(strings = {"no-back-signature", "foreign-back-signature"})
+    void stolenSigningSubkeyIsNotAccepted(String name) throws Exception {
+        Keyring r = new Keyring(tmp);
+        KeyInfo k = r.importKeys(in(Files.readAllBytes(DIR.resolve("hostile/" + name + ".asc")))).get(0);
+        assertTrue(k.subkeys().stream().noneMatch(s -> s.signs() && s.usable()), k.toString());
+        SignatureResult s = new Engine(r).verifyDetached(in("idea".getBytes()),
+            Files.readAllBytes(DIR.resolve("hostile/" + name + ".sig"))).get(0);
+        assertEquals(SignatureResult.Status.INVALID, s.status(), s.toString());
+    }
+
+    @Test void decompressionBombStopsAtTheLimit() throws Exception {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        org.bouncycastle.openpgp.PGPCompressedDataGenerator c =
+            new org.bouncycastle.openpgp.PGPCompressedDataGenerator(org.bouncycastle.bcpg.CompressionAlgorithmTags.ZIP);
+        try (java.io.OutputStream co = c.open(bo);
+             java.io.OutputStream lo = new org.bouncycastle.openpgp.PGPLiteralDataGenerator()
+                 .open(co, 'b', "", 40L << 20, new java.util.Date())) {
+            lo.write(new byte[40 << 20]);
+        }
+        byte[] bomb = bo.toByteArray();
+        assertTrue(bomb.length < 100_000);
+        Engine e = new Engine(new Keyring(tmp));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        e.decrypt(in(bomb), out, null, null);
+        assertEquals(40 << 20, out.size());
+        e.maxPlain = 10 << 20;
+        assertThrows(HexadException.class, () -> e.decrypt(in(bomb), new ByteArrayOutputStream(), null, null));
+    }
 }

@@ -48,14 +48,15 @@ fn report(sigs: &[SignatureResult]) -> bool {
 
 fn run() -> Res<bool> {
     let mut args = std::env::args().skip(1).peekable();
-    let (mut home, mut pass, mut password, mut sign, mut out, mut to, mut binary) =
-        (String::from("."), String::new(), String::new(), None, None, Vec::new(), false);
+    let (mut home, mut pass, mut new_pass, mut password, mut sign, mut out, mut to, mut binary) =
+        (String::from("."), String::new(), String::new(), String::new(), None, None, Vec::new(), false);
     let mut pos = Vec::new();
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_default();
         match a.as_str() {
             "--home" => home = value(),
             "--passphrase-file" => pass = fs::read_to_string(value()).map_err(io)?.trim_end().into(),
+            "--new-passphrase-file" => new_pass = fs::read_to_string(value()).map_err(io)?.trim_end().into(),
             "--password-file" => password = fs::read_to_string(value()).map_err(io)?.trim_end().into(),
             "--sign" => sign = Some(value()),
             "--to" => to.push(value()),
@@ -75,6 +76,10 @@ fn run() -> Res<bool> {
     match arg(0).as_str() {
         "generate" => {
             println!("{}", r.generate(&arg(1), &arg(2), &pass, None)?.fingerprint);
+            save(home, &r)?;
+        }
+        "passphrase" => {
+            r.change_passphrase(&arg(1), &pass, &new_pass)?;
             save(home, &r)?;
         }
         "import" => {

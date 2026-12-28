@@ -22,12 +22,18 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
+import org.bouncycastle.bcpg.AEADAlgorithmTags;
+import org.bouncycastle.bcpg.BCPGObject;
 import org.bouncycastle.bcpg.KeyIdentifier;
+import org.bouncycastle.bcpg.PublicKeyPacket;
 import org.bouncycastle.bcpg.S2K;
 import org.bouncycastle.bcpg.SecretKeyPacket;
+import org.bouncycastle.bcpg.SecretSubkeyPacket;
 import org.bouncycastle.bcpg.SignatureSubpacketTags;
+import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags;
 import org.bouncycastle.bcpg.sig.RevocationReasonTags;
 import org.bouncycastle.openpgp.PGPException;
+import org.bouncycastle.openpgp.PGPPrivateKey;
 import org.bouncycastle.openpgp.PGPPublicKey;
 import org.bouncycastle.openpgp.PGPPublicKeyRing;
 import org.bouncycastle.openpgp.PGPSecretKey;
@@ -37,9 +43,10 @@ import org.bouncycastle.openpgp.PGPSignatureSubpacketGenerator;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate.OpenPGPComponentKey;
 import org.bouncycastle.openpgp.api.OpenPGPKey;
-import org.bouncycastle.openpgp.api.OpenPGPKeyEditor;
 import org.bouncycastle.openpgp.api.OpenPGPKeyGenerator;
 import org.bouncycastle.openpgp.api.SignatureParameters;
+import org.bouncycastle.openpgp.operator.PBESecretKeyEncryptor;
+import org.bouncycastle.openpgp.operator.bc.BcAEADSecretKeyEncryptorBuilder;
 import org.bouncycastle.util.encoders.Hex;
 
 /**
@@ -144,11 +151,11 @@ public final class Keyring {
     static KeyInfo describe(OpenPGPCertificate c, boolean verified) {
         Date now = new Date();
         List<String> uids = new ArrayList<>();
-        for (OpenPGPCertificate.OpenPGPUserId u : c.getValidUserIds(now)) uids.add(u.getUserId());
+        for (OpenPGPCertificate.OpenPGPUserId u : c.getValidUserIds(now)) uids.add(Pgp.displaySafe(u.getUserId()));
         if (uids.isEmpty()) {
             for (OpenPGPCertificate.OpenPGPUserId u : c.getAllUserIds()) {
                 try {
-                    if (u.getLatestSelfSignature() != null) uids.add(u.getUserId());
+                    if (u.getLatestSelfSignature() != null) uids.add(Pgp.displaySafe(u.getUserId()));
                 } catch (RuntimeException ignored) {
                     // A user ID whose binding cannot be evaluated is not shown.
                 }
@@ -201,9 +208,9 @@ public final class Keyring {
                 case SLHDSA256S: k = g.slhDsaShake256sMlKem1024X448Key(uid); break;
                 default: k = g.ed25519x25519Key(uid);
             }
-            boolean protect = passphrase != null && passphrase.length > 0;
-            OpenPGPKey key = protect ? k.build(passphrase.clone()) : k.build();
-            if (expires != null) key = withExpiry(key, passphrase, expires);
+            OpenPGPKey key = k.build();
+            if (expires != null) key = withExpiry(key, null, expires);
+            key = relock(key, null, passphrase);
             put(key);
             setVerified(fpr(key), true);
             return get(fpr(key));
@@ -320,20 +327,51 @@ public final class Keyring {
         OpenPGPKey key = secret(fingerprint);
         checkPassphrase(key, oldPass);
         try {
-            // Work on a copy so a failure half-way cannot leave subkeys under different passphrases.
-            OpenPGPKey copy = new OpenPGPKey(new PGPSecretKeyRing(key.getPGPSecretKeyRing().getEncoded(),
-                Pgp.IMPL.keyFingerPrintCalculator()), Pgp.IMPL);
-            OpenPGPKeyEditor ed = Pgp.API.editKey(copy, clonePass(oldPass));
-            for (Map.Entry<KeyIdentifier, OpenPGPKey.OpenPGPSecretKey> e : copy.getSecretKeys().entrySet()) {
-                if (e.getValue().getPGPSecretKey().isPrivateKeyEmpty()) continue;
-                boolean locked = e.getValue().isLocked();
-                ed.changePassphrase(e.getKey(), locked ? clonePass(oldPass) : null,
-                    newPass == null || newPass.length == 0 ? null : newPass.clone(), true);
-            }
-            return put(ed.done());
+            return put(relock(key, oldPass, newPass));
         } catch (PGPException | IOException e) {
             throw Pgp.wrap("Could not change the passphrase", e);
         }
+    }
+
+    /**
+     * Returns a copy with every secret part protected by {@code newPass} using Argon2id and AES-256-OCB, or
+     * unprotected if that is empty.
+     *
+     * <p>The packets are put together here because BouncyCastle 1.87 leaves a SHA-1 checksum inside the AEAD
+     * plaintext. RFC 9580, section 5.5.3 has none there, and stricter programs then refuse to open the key.
+     */
+    private static OpenPGPKey relock(OpenPGPKey key, char[] oldPass, char[] newPass)
+        throws PGPException, IOException, HexadException {
+        boolean protect = newPass != null && newPass.length > 0;
+        PGPSecretKeyRing ring = key.getPGPSecretKeyRing();
+        for (OpenPGPKey.OpenPGPSecretKey k : key.getSecretKeys().values()) {
+            PGPSecretKey old = k.getPGPSecretKey();
+            if (old.isPrivateKeyEmpty()) continue;
+            PGPPrivateKey priv = Pgp.unlock(k, oldPass).getKeyPair().getPrivateKey();
+            PGPPublicKey pub = old.getPublicKey();
+            boolean primary = pub.isMasterKey();
+            PGPSecretKey fresh;
+            if (protect) {
+                PublicKeyPacket pp = pub.getPublicKeyPacket();
+                byte[] plain = ((BCPGObject) priv.getPrivateKeyDataPacket()).getEncoded();
+                PBESecretKeyEncryptor enc = new BcAEADSecretKeyEncryptorBuilder(AEADAlgorithmTags.OCB,
+                    SymmetricKeyAlgorithmTags.AES_256, S2K.Argon2Params.memoryConstrainedParameters())
+                    .build(newPass.clone(), pp);
+                byte[] locked = enc.encryptKeyData(plain, 0, plain.length);
+                java.util.Arrays.fill(plain, (byte) 0);
+                SecretKeyPacket sp = primary
+                    ? new SecretKeyPacket(pp, enc.getAlgorithm(), enc.getAeadAlgorithm(), SecretKeyPacket.USAGE_AEAD,
+                        enc.getS2K(), enc.getCipherIV(), locked)
+                    : new SecretSubkeyPacket(pp, enc.getAlgorithm(), enc.getAeadAlgorithm(),
+                        SecretKeyPacket.USAGE_AEAD, enc.getS2K(), enc.getCipherIV(), locked);
+                fresh = new PGPSecretKey(sp, pub);
+            } else {
+                fresh = new PGPSecretKey(priv, pub, null, primary, null);
+            }
+            ring = PGPSecretKeyRing.insertSecretKey(ring, fresh);
+        }
+        // Reading it back proves that what is about to be stored is well formed.
+        return new OpenPGPKey(new PGPSecretKeyRing(ring.getEncoded(), Pgp.IMPL.keyFingerPrintCalculator()), Pgp.IMPL);
     }
 
     /** Sets or clears ({@code null}) the expiry date. Only v6 keys are supported. */
