@@ -109,4 +109,4 @@ the repository.
 | AndroidX, Jetpack Compose, Kotlin | Apache 2.0 | Android |
 | rPGP and RustCrypto | MIT or Apache 2.0 | Browser |
 
-Hexad's own source has no licence yet. Choose one before giving the program to others.
+Hexad's own source is under the MIT licence, see `LICENSE`. The parts above keep their own licences.
