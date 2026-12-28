@@ -98,3 +98,15 @@ the repository.
 
 `core/` OpenPGP rules on BouncyCastle, used by `desktop/` and `android/`; `web/engine/` the same rules on rPGP;
 `web/ui/` the page; `windows/` launcher and installer; `interop/` tests between the engines.
+
+## Included software
+
+| Part | Licence | Used in |
+|---|---|---|
+| BouncyCastle | Bouncy Castle Licence (MIT style) | Windows, Android, Java |
+| FlatLaf | Apache 2.0 | Windows, Java |
+| Eclipse Temurin (OpenJDK) | GPL 2 with Classpath Exception; texts in `runtime/legal` | Windows |
+| AndroidX, Jetpack Compose, Kotlin | Apache 2.0 | Android |
+| rPGP and RustCrypto | MIT or Apache 2.0 | Browser |
+
+Hexad's own source has no licence yet. Choose one before giving the program to others.
