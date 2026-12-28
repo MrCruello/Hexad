@@ -13,6 +13,16 @@ tasks.withType(JavaCompile).configureEach {
 dependencies {
     implementation project(':core')
     implementation 'com.formdev:flatlaf:3.8'
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+    // Keeps the test's "dark appearance" choice out of the real user's preferences.
+    systemProperty 'java.util.prefs.userRoot', layout.buildDirectory.dir('prefs').get().asFile.path
+    systemProperty 'hexad.shots', System.getenv('HEXAD_SHOTS') ?: ''
 }
 
 def appVersion = '1.0.0'
