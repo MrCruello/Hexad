@@ -45,7 +45,7 @@ const nameOf = (k) => k.userIds[0] || `Key ${k.fingerprint.slice(0, 16)}`;
 const shortId = (k) => k.fingerprint.slice(0, 16).replace(/(.{4})(?=.)/g, '$1 ');
 const size = (n) => (n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
-/** Filled when a key resists quantum attack, half when only partly, outline when classical. Always next to text. */
+/** Filled when a key resists quantum attack, half when only partly, outline when classical, crossed when unusable. Always next to text. */
 function hexIcon(level) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -61,6 +61,7 @@ function hexIcon(level) {
   const line = { fill: 'none', stroke: 'var(--accent)', 'stroke-width': '2.5', 'stroke-linejoin': 'round' };
   if (level === 1) path('M16 3v26L4.500 22.500v-13z', { fill: 'var(--accent)' });
   path('M16 3l11.500 6.500v13L16 29 4.500 22.500v-13z', level === 2 ? { ...line, fill: 'var(--accent)' } : line);
+  if (level === -1) path('M10.500 10.500l11 11M21.500 10.500l-11 11', line);
   return svg;
 }
 const pqLevel = (k) => (k.postQuantumEncryption && k.postQuantumSigning ? 2 : k.postQuantumEncryption || k.postQuantumSigning ? 1 : 0);
@@ -202,7 +203,8 @@ async function run(btn, out, text, job) {
 /** Text or files, with drag and drop. */
 function source({ label, placeholder, multiple = true, onchange }) {
   const src = { mode: 'text', files: [], text: () => area.value };
-  const area = h('textarea.code', { placeholder, 'aria-label': label, spellcheck: false, oninput: () => onchange?.() });
+  const area = h('textarea.code', { placeholder, 'aria-label': label, oninput: () => onchange?.() });
+  area.spellcheck = false;
   const list = h('ul.files');
   const pick = h('input', { type: 'file', multiple, hidden: true, onchange: () => { add(pick.files); pick.value = ''; } });
   const drop = h('div.drop', null, h('p', null, multiple ? 'Drop files here' : 'Drop a file here'), button(multiple ? 'Choose files' : 'Choose a file', () => pick.click()), pick);
@@ -235,7 +237,7 @@ const bytes = async (file) => new Uint8Array(await file.arrayBuffer());
 const passInput = (props) => h('input', { type: 'password', autocomplete: 'off', ...props });
 
 function output(text, fileName) {
-  return h('div.stack', null, h('textarea.code', { readOnly: true, value: text, 'aria-label': 'Result' }),
+  return h('div.stack', null, h('textarea.code.long', { readOnly: true, value: text, 'aria-label': 'Result' }),
     h('div.row', null, copyButton(() => text), button('Save as file', () => download(utf8(text), fileName))));
 }
 
@@ -304,8 +306,8 @@ function encryptPage() {
 
   fill();
   return [head('Encrypt'), h('div.two', null,
-    h('div.panel.stack', null, src.el, go, out),
-    h('div.panel.stack', null,
+    h('div.panel.stack', null, src.el),
+    h('div.panel.stack.side', null,
       h('fieldset', null, h('legend', null, 'Who can open it'),
         usable.length ? h('div.stack', null, usable.length > 5 && filter, list)
           : note('', 'No keys to encrypt to yet', h('div.row', null, 'Create your own or import someone else\'s.', button('Go to keys', () => goKeys())))),
@@ -313,7 +315,8 @@ function encryptPage() {
       safety,
       field('Sign as', signer.select, signer.mine.length ? null : 'You need a secret key of your own to sign.'),
       signer.passField,
-      armor.el))];
+      armor.el),
+    h('div.stack', null, go, out))];
 }
 const goKeys = () => go('keys');
 
@@ -338,9 +341,10 @@ function signPage() {
   if (!signer.mine.length) {
     return [head('Sign'), note('', 'You need a key of your own to sign', h('div.row', null, 'Create one first.', button('Go to keys', goKeys)))];
   }
-  return [head('Sign'), h('div.two', null, h('div.panel.stack', null, src.el, go, out),
-    h('div.panel.stack', null, field('Sign as', signer.select), signer.passField,
-      h('p.hint', null, 'Text stays readable, with the signature underneath. For files you get a separate .sig file. Signing does not hide anything.')))];
+  return [head('Sign'), h('div.two', null, h('div.panel.stack', null, src.el),
+    h('div.panel.stack.side', null, field('Sign as', signer.select), signer.passField,
+      h('p.hint', null, 'Text stays readable, with the signature underneath. For files you get a separate .sig file. Signing does not hide anything.')),
+    h('div.stack', null, go, out))];
 }
 
 // ---- decrypt and verify ----------------------------------------------------------------------------------
@@ -463,7 +467,7 @@ function keysPage() {
   const list = groups.filter(([, ks]) => ks.length).map(([title, ks]) => h('section.keylist', null, h('h2', null, title), h('ul.items', null,
     ks.map((k) => h('li', null, h('button', {
       type: 'button', 'aria-current': k === selected ? 'true' : null, onclick: () => { state.selected = k.fingerprint; render(); },
-    }, hexIcon(pqLevel(k)), h('span.who', null, nameOf(k), h('small', null, [shortId(k), statusText(k) || (k.verified ? 'Verified' : 'Not verified')].join(' · ')))))))));
+    }, hexIcon(k.status === 'VALID' ? pqLevel(k) : -1), h('span.who', null, nameOf(k), h('small', null, [shortId(k), statusText(k) || (k.verified ? 'Verified' : 'Not verified')].join(' · ')))))))));
   return [
     head('Keys', button('New key', newKey, 'main'), button('Import', importDialog), state.keys.length > 0 && button('Back up all', backup)),
     h('div.stack', null,
@@ -483,13 +487,13 @@ function keyDetail(k) {
     try { await engine.call(op, args); await refresh(); render(); } catch (e) { alertDialog(e.message); }
   };
   return h('section.panel.stack', { 'aria-label': nameOf(k) },
-    h('div.row', null, hexIcon(pqLevel(k)), h('h2.who', null, nameOf(k))),
+    h('div.row', null, hexIcon(k.status === 'VALID' ? pqLevel(k) : -1), h('h2.who', null, nameOf(k))),
     status,
     h('div.stack', null, h('h3', null, 'Fingerprint'), fingerprint(k.fingerprint),
       k.verified ? h('div.row', null, h('span', null, '✓ You marked this fingerprint as verified.'), !k.secret && button('Undo', act('setVerified', { fpr: k.fingerprint, on: false })))
         : h('div.row', null, h('span.hint.who', null, 'Compare every group with the owner, in person or by phone. Then:'), button('Mark as verified', act('setVerified', { fpr: k.fingerprint, on: true })))),
     h('dl.facts', null, [
-      ['Safety', pqText(k)],
+      k.status === 'VALID' && ['Safety', pqText(k)],
       ['Type', `OpenPGP v${k.version}, ${k.algorithm}`],
       ...k.subkeys.map((s) => ['Subkey', `${s.algorithm} (${[s.encrypts && 'encrypts', s.signs && 'signs'].filter(Boolean).join(', ') || 'not in use'})`]),
       ['Created', day(k.created)],

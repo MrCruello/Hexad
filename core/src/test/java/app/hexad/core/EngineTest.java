@@ -53,6 +53,7 @@ class EngineTest {
     void roundTripEveryKeyType(KeyProfile p) throws Exception {
         KeyInfo alice = a.generate(p, "Alice <alice@example.org>", PASS, null);
         assertEquals(6, alice.version());
+        assertNull(alice.expires(), "no expiry was asked for");
         assertEquals(p.postQuantum, alice.postQuantum());
         assertTrue(alice.passphraseProtected() && alice.canEncrypt() && alice.canSign() && alice.verified());
         for (OpenPGPKey.OpenPGPSecretKey k : a.secret(alice.fingerprint()).getSecretKeys().values()) {

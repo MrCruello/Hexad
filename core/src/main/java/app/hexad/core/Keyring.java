@@ -197,7 +197,8 @@ public final class Keyring {
             throw new HexadException(HexadException.Kind.INVALID_INPUT, "Enter a name or email address for the key.");
         }
         try {
-            OpenPGPKeyGenerator g = Pgp.API.generateKey();
+            // Dated two seconds back so that the signature replacing BouncyCastle's own is newer without waiting.
+            OpenPGPKeyGenerator g = Pgp.API.generateKey(new Date(System.currentTimeMillis() / 1000 * 1000 - 2000));
             OpenPGPKeyGenerator.WithPrimaryKey k;
             String uid = userId.trim();
             switch (profile) {
@@ -209,7 +210,8 @@ public final class Keyring {
                 default: k = g.ed25519x25519Key(uid);
             }
             OpenPGPKey key = k.build();
-            if (expires != null) key = withExpiry(key, null, expires);
+            // Always: BouncyCastle otherwise lets every new key expire after five years.
+            key = withExpiry(key, null, expires);
             key = relock(key, null, passphrase);
             put(key);
             setVerified(fpr(key), true);
