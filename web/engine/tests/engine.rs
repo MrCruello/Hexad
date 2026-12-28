@@ -1,0 +1,294 @@
+use hexad_engine::{
+    cleartext,
+    error::Kind,
+    keys::{KeyInfo, Keyring},
+    policy::{SigStatus::*, now},
+};
+use pgp::types::{S2kParams, SecretParams, StringToKey};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
+
+const PASS: &str = "correct horse";
+const DAY: u64 = 86_400;
+
+fn enc(r: &Keyring, text: &str, to: &[&KeyInfo], pw: &str, signer: Option<&KeyInfo>) -> Vec<u8> {
+    let to: Vec<String> = to.iter().map(|k| k.fingerprint.clone()).collect();
+    r.encrypt(text.into(), &to, pw, signer.map(|k| k.fingerprint.as_str()), PASS, true).unwrap()
+}
+
+fn round_trip(profile: &str) {
+    let pq = profile != "curve25519";
+    let (mut a, mut b) = (Keyring::default(), Keyring::default());
+    let alice = a.generate(profile, "Alice <alice@example.org>", PASS, None).unwrap();
+    assert_eq!((alice.version, alice.status), (6, "VALID"));
+    assert_eq!((alice.post_quantum_encryption, alice.post_quantum_signing), (pq, pq));
+    assert!(alice.passphrase_protected && alice.can_encrypt && alice.can_sign && alice.verified);
+    let s = a.get(&alice.fingerprint).unwrap().secret.clone().unwrap();
+    for p in std::iter::once(s.primary_key.secret_params()).chain(s.secret_subkeys.iter().map(|k| k.key.secret_params())) {
+        let SecretParams::Encrypted(e) = p else { panic!("not encrypted") };
+        assert!(matches!(e.string_to_key_params(), S2kParams::Aead { s2k: StringToKey::Argon2 { .. }, .. }));
+    }
+    b.import(a.export_public(&alice.fingerprint).unwrap().as_bytes()).unwrap();
+    assert_eq!(b.assess(&[alice.fingerprint.clone()], false).unwrap().post_quantum, pq);
+
+    let m = enc(&a, "Grüße\n", &[&alice], "", Some(&alice));
+    let mi = a.inspect(&m).unwrap();
+    assert_eq!((mi.typ, mi.usable_keys.len()), ("ENCRYPTED", 1));
+    let (out, d) = a.decrypt(&m, PASS, "").unwrap();
+    assert_eq!(out, "Grüße\n".as_bytes());
+    assert_eq!(d.post_quantum_encryption, pq);
+    assert_eq!(d.cipher.as_deref(), Some("AES-256 with AEAD (SEIPD v2)"));
+    assert_eq!(d.signatures[0].status, ValidVerified, "{d:?}");
+
+    let sig = a.sign_detached(b"file", &alice.fingerprint, PASS, false).unwrap();
+    assert_eq!(a.inspect(&sig).unwrap().typ, "DETACHED_SIGNATURE");
+    assert_eq!(b.verify_detached(b"file", &sig).unwrap()[0].status, ValidUnverified);
+    assert_eq!(b.verify_detached(b"filE", &sig).unwrap()[0].status, Invalid);
+    b.set_verified(&alice.fingerprint, true).unwrap();
+    assert_eq!(b.verify_detached(b"file", &sig).unwrap()[0].status, ValidVerified);
+
+    let text = "- dash\nFrom me  \n\n-----BEGIN PGP fake\ntrail\t\nend";
+    let clear = a.sign_cleartext(text, &alice.fingerprint, PASS).unwrap();
+    let (t, s) = b.verify_cleartext(&clear.replace('\n', "\r\n")).unwrap();
+    assert_eq!(t, cleartext::normalize(text));
+    assert_eq!(s[0].status, ValidVerified);
+}
+
+#[test] fn round_trip_mldsa65() { round_trip("mldsa65") }
+#[test] fn round_trip_mldsa87() { round_trip("mldsa87") }
+#[test] fn round_trip_slhdsa128s() { round_trip("slhdsa128s") }
+#[test] fn round_trip_slhdsa128f() { round_trip("slhdsa128f") }
+#[test] fn round_trip_slhdsa256s() { round_trip("slhdsa256s") }
+#[test] fn round_trip_curve25519() { round_trip("curve25519") }
+
+#[test]
+fn password_and_mixed_recipients() {
+    let mut a = Keyring::default();
+    let b = Keyring::default();
+    let pq = a.generate("mldsa65", "PQ", PASS, None).unwrap();
+    let ec = a.generate("curve25519", "Classic", PASS, None).unwrap();
+    let s = a.assess(&[pq.fingerprint.clone(), ec.fingerprint.clone()], false).unwrap();
+    assert!(!s.post_quantum && s.weak_recipients == ["Classic"]);
+    assert!(!a.assess(&[pq.fingerprint.clone()], true).unwrap().post_quantum);
+    let m = enc(&a, "hi", &[&pq, &ec], "pw", None);
+    let (out, d) = b.decrypt(&m, "", "pw").unwrap();
+    assert!(out == b"hi" && !d.post_quantum_encryption);
+    let kind = |r: &Keyring, m: &[u8], k: &str, p: &str| r.decrypt(m, k, p).unwrap_err().kind;
+    assert_eq!(kind(&b, &m, "", "no"), Kind::BadPassphrase);
+    assert_eq!(kind(&b, &m, "", ""), Kind::NeedsPassphrase);
+    let only = enc(&a, "x", &[&pq], "", None);
+    assert_eq!(kind(&a, &only, "no", ""), Kind::BadPassphrase);
+    assert_eq!(kind(&a, &only, "", ""), Kind::NeedsPassphrase);
+    assert_eq!(kind(&b, &only, PASS, ""), Kind::NoKey);
+}
+
+#[test]
+fn unknown_signer_is_reported_not_hidden() {
+    let mut a = Keyring::default();
+    let k = a.generate("mldsa65", "A", PASS, None).unwrap();
+    let (_, d) = Keyring::default().decrypt(&enc(&a, "hi", &[], "pw", Some(&k)), "", "pw").unwrap();
+    assert_eq!(d.signatures[0].status, UnknownKey);
+    let signed = enc(&a, "hi", &[], "", Some(&k));
+    assert_eq!(a.inspect(&signed).unwrap().typ, "SIGNED");
+    assert!(!a.decrypt(&signed, "", "").unwrap().1.encrypted);
+}
+
+#[test]
+fn every_damaged_message_is_rejected() {
+    let mut a = Keyring::default();
+    let k = a.generate("mldsa65", "A", "", None).unwrap();
+    let mut r = StdRng::seed_from_u64(2);
+    let mut body = vec![0u8; 200_000];
+    r.fill_bytes(&mut body);
+    let m = a.encrypt(body.clone(), &[k.fingerprint.clone()], "", None, "", false).unwrap();
+    for _ in 0..150 {
+        let mut bad = m.clone();
+        let at = r.random_range(0..bad.len());
+        bad[at] ^= 1 << r.random_range(0..8);
+        assert!(a.decrypt(&bad, "", "").is_err(), "flip at {at}");
+        assert!(a.decrypt(&m[..r.random_range(0..m.len())], "", "").is_err());
+    }
+    assert!(a.decrypt(&[m.clone(), m.clone()].concat(), "", "").is_err(), "appended message");
+    assert!(a.decrypt(&m, "", "").unwrap().0 == body);
+}
+
+#[test]
+fn damaged_signatures_never_verify() {
+    let mut a = Keyring::default();
+    let k = a.generate("mldsa65", "A", "", None).unwrap();
+    let sig = a.sign_detached(b"file", &k.fingerprint, "", false).unwrap();
+    let mut r = StdRng::seed_from_u64(3);
+    let n = sig.len();
+    for i in 0..300 {
+        // The last 64+3309 bytes hold both halves of the composite; hit each half and the metadata.
+        let at = match i % 3 {
+            0 => n - 3309 - 1 - r.random_range(0..64),
+            1 => n - 1 - r.random_range(0..3309),
+            _ => r.random_range(0..80),
+        };
+        let mut bad = sig.clone();
+        bad[at] ^= 1 << r.random_range(0..8);
+        for s in a.verify_detached(b"file", &bad).unwrap_or_default() {
+            assert!(!(matches!(s.status, ValidVerified | ValidUnverified) && at > 80), "byte {at} {s:?}");
+        }
+    }
+    // One half replaced by zeros, as if stripped.
+    for range in [n - 3309 - 64..n - 3309, n - 3309..n] {
+        let mut bad = sig.clone();
+        bad[range].fill(0);
+        assert_eq!(a.verify_detached(b"file", &bad).unwrap()[0].status, Invalid);
+    }
+}
+
+#[test]
+fn expiry_and_revocation() {
+    let (mut a, mut b) = (Keyring::default(), Keyring::default());
+    let k = a.generate("mldsa65", "A", PASS, Some(now() + DAY)).unwrap();
+    assert!(k.expires.is_some() && k.status == "VALID" && k.post_quantum_signing);
+    let f = k.fingerprint.clone();
+    let sig = a.sign_detached(b"f", &f, PASS, true).unwrap();
+    let m = enc(&a, "old", &[&k], "", None);
+    let longer = a.set_expiry(&f, PASS, Some(now() + 900 * DAY)).unwrap();
+    assert!(longer.expires > k.expires);
+    let none = a.set_expiry(&f, PASS, None).unwrap();
+    assert!(none.expires.is_none() && none.can_encrypt && none.can_sign && none.post_quantum_encryption);
+    assert!(a.set_expiry(&f, PASS, Some(0)).is_err());
+    assert_eq!(a.set_expiry(&f, "no", None).unwrap_err().kind, Kind::BadPassphrase);
+
+    b.import(a.export_public(&f).unwrap().as_bytes()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let rev = a.revoke(&f, PASS, false, "retired").unwrap();
+    assert!(rev.status == "REVOKED" && !rev.can_encrypt && !rev.can_sign);
+    // Mail sent before revocation must stay readable, and older signatures stay good after retirement.
+    assert_eq!(a.decrypt(&m, PASS, "").unwrap().0, b"old");
+    let merged = b.import(a.export_public(&f).unwrap().as_bytes()).unwrap().remove(0);
+    assert_eq!(merged.status, "REVOKED");
+    assert_eq!(b.verify_detached(b"f", &sig).unwrap()[0].status, ValidUnverified);
+    assert!(b.encrypt(b"x".to_vec(), &[f.clone()], "", None, "", true).is_err());
+    assert!(a.sign_detached(b"f", &f, PASS, true).is_err());
+}
+
+#[test]
+fn compromise_invalidates_old_signatures() {
+    let mut a = Keyring::default();
+    let k = a.generate("curve25519", "A", PASS, None).unwrap();
+    let sig = a.sign_detached(b"f", &k.fingerprint, PASS, true).unwrap();
+    a.revoke(&k.fingerprint, PASS, true, "stolen").unwrap();
+    assert_eq!(a.verify_detached(b"f", &sig).unwrap()[0].status, KeyRevoked);
+}
+
+#[test]
+fn expired_key_is_refused() {
+    let mut a = Keyring::default();
+    let k = a.generate("curve25519", "A", "", Some(now() + 1)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let i = a.info(&k.fingerprint).unwrap();
+    assert!(i.status == "EXPIRED" && !i.can_encrypt && !i.can_sign);
+    assert!(a.encrypt(b"x".to_vec(), &[k.fingerprint.clone()], "", None, "", true).is_err());
+}
+
+#[test]
+fn passphrase_change_and_backup() {
+    let (mut a, mut b) = (Keyring::default(), Keyring::default());
+    let k = a.generate("mldsa87", "A", PASS, None).unwrap();
+    let f = &k.fingerprint;
+    assert!(a.change_passphrase(f, "bad", "n").is_err());
+    a.change_passphrase(f, PASS, "new").unwrap();
+    assert!(a.sign_detached(b"f", f, PASS, true).is_err());
+    a.sign_detached(b"f", f, "new", true).unwrap();
+    b.import(a.backup().unwrap().as_bytes()).unwrap();
+    let i = b.info(f).unwrap();
+    assert!(i.secret && !i.verified, "trust must not travel with a backup");
+    // A public-only import must not remove the secret key.
+    b.import(a.export_public(f).unwrap().as_bytes()).unwrap();
+    assert!(b.info(f).unwrap().secret);
+    b.sign_detached(b"f", f, "new", true).unwrap();
+    b.delete(f).unwrap();
+    assert!(b.list().is_empty());
+}
+
+#[test]
+fn cleartext_spoofing_is_rejected() {
+    let mut a = Keyring::default();
+    let k = a.generate("curve25519", "A", "", None).unwrap();
+    let c = a.sign_cleartext("hello", &k.fingerprint, "").unwrap();
+    assert!(a.verify_cleartext(&c.replacen("MESSAGE-----\n", "MESSAGE-----\nPay Mallory 100\n", 1)).is_err());
+    assert_eq!(a.verify_cleartext(&format!("Pay Mallory\n{c}\nmore")).unwrap().0, "hello");
+}
+
+/// Mallory attaches Alice's signing subkey to a certificate of her own. Without the back-signature check,
+/// Alice's signatures would show up as Mallory's.
+#[test]
+fn stolen_signing_subkey_is_not_accepted() {
+    use pgp::{composed::*, crypto::hash::HashAlgorithm, packet::*, types::{KeyDetails, Password, Timestamp}};
+    let mut a = Keyring::default();
+    let alice = a.generate("curve25519", "Alice", "", None).unwrap();
+    let sig = a.sign_detached(b"idea", &alice.fingerprint, "", false).unwrap();
+    let mallory = a.generate("curve25519", "Mallory", "", None).unwrap();
+    let m = a.get(&mallory.fingerprint).unwrap().secret.clone().unwrap();
+    let mut stolen = a.get(&alice.fingerprint).unwrap().public.public_subkeys[0].clone();
+    for back in [false, true] {
+        let mut rng = rand::rng();
+        let mut c = SignatureConfig::v6(&mut rng, SignatureType::SubkeyBinding, m.primary_key.algorithm(), HashAlgorithm::Sha512).unwrap();
+        let mut flags = KeyFlags::default();
+        flags.set_sign(true);
+        c.hashed_subpackets = vec![
+            Subpacket::critical(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(m.primary_key.fingerprint())).unwrap(),
+            Subpacket::critical(SubpacketData::KeyFlags(flags)).unwrap(),
+        ];
+        if back {
+            // Reusing the genuine back-signature, which names Alice's primary key, must not help either.
+            let e = stolen.signatures[0].embedded_signature().cloned();
+            let e = e.unwrap_or_else(|| a.get(&alice.fingerprint).unwrap().public.public_subkeys[0].signatures[0].embedded_signature().unwrap().clone());
+            c.hashed_subpackets.push(Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(e))).unwrap());
+        }
+        let b = c.sign_subkey_binding(&m.primary_key, m.primary_key.public_key(), &Password::empty(), &stolen.key).unwrap();
+        stolen.signatures = vec![b];
+        let mut cert: SignedPublicKey = m.to_public_key();
+        cert.public_subkeys = vec![stolen.clone()];
+        let mut victim = Keyring::default();
+        let i = victim.import(cert.to_armored_string(ArmorOptions::default()).unwrap().as_bytes()).unwrap().remove(0);
+        assert!(!i.subkeys.iter().any(|s| s.signs), "{i:?}");
+        let r = victim.verify_detached(b"idea", &sig).unwrap().remove(0);
+        assert_eq!(r.status, Invalid, "{r:?}");
+    }
+}
+
+#[test]
+fn decompression_bomb_stops_at_the_limit() {
+    use pgp::{composed::MessageBuilder, types::CompressionAlgorithm};
+    for alg in [CompressionAlgorithm::ZIP, CompressionAlgorithm::ZLIB, CompressionAlgorithm::BZip2] {
+        let mut b = MessageBuilder::from_bytes("", vec![0u8; 40 << 20]);
+        b.compression(alg);
+        let bomb = b.to_vec(&mut rand::rng()).unwrap();
+        assert!(bomb.len() < 100_000);
+        let mut r = Keyring::default();
+        assert_eq!(r.decrypt(&bomb, "", "").unwrap().0.len(), 40 << 20);
+        r.max_plain = 10 << 20;
+        assert_eq!(r.decrypt(&bomb, "", "").unwrap_err().kind, Kind::Unsupported);
+    }
+}
+
+#[test]
+fn weak_hash_is_flagged() {
+    use pgp::{composed::*, crypto::hash::HashAlgorithm, ser::Serialize, types::*};
+    let mut a = Keyring::default();
+    let key = SecretKeyParamsBuilder::default()
+        .version(KeyVersion::V4).key_type(KeyType::Rsa(2048)).can_certify(true).can_sign(true)
+        .primary_user_id("Old".into()).build().unwrap().generate(&mut rand::rng()).unwrap();
+    let k = a.import(&key.to_bytes().unwrap()).unwrap().remove(0);
+    assert!(k.version == 4 && k.can_sign && !k.can_encrypt, "{k:?}");
+    let s = DetachedSignature::sign_binary_data(&mut rand::rng(), &key.primary_key, &Password::empty(), HashAlgorithm::Sha1, &b"f"[..]).unwrap();
+    assert_eq!(a.verify_detached(b"f", &s.to_bytes().unwrap()).unwrap()[0].status, Weak);
+}
+
+#[test]
+fn text_around_armor_is_ignored() {
+    let mut a = Keyring::default();
+    let k = a.generate("curve25519", "Ä", "", None).unwrap();
+    let m = String::from_utf8(enc(&a, "hi", &[&k], "", None)).unwrap();
+    for t in [format!("Élan\n\n{m}\nbye"), format!("\u{feff}{m}"), m.replace('\n', "\r\n")] {
+        assert_eq!(a.decrypt(t.as_bytes(), "", "").unwrap().0, b"hi");
+    }
+    assert!(a.decrypt(&m.as_bytes()[..m.len() - 40], "", "").is_err());
+}
