@@ -225,7 +225,11 @@ public final class Engine {
         try {
             BufferedInputStream b = new BufferedInputStream(in, 1 << 16);
             b.mark(1 << 16);
-            byte[] head = b.readNBytes(8192);
+            byte[] head = new byte[8192];
+            int got = 0;
+            // InputStream.readNBytes does not exist before Android 13.
+            for (int n; got < head.length && (n = b.read(head, got, head.length - got)) > 0; ) got += n;
+            head = java.util.Arrays.copyOf(head, got);
             b.reset();
             String s = new String(head, StandardCharsets.ISO_8859_1);
             if (s.contains(Cleartext.BEGIN)) return simple(MessageInfo.Type.CLEARTEXT_SIGNED);

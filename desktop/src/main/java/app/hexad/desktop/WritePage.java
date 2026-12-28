@@ -68,11 +68,7 @@ final class WritePage extends JPanel implements MainWindow.Page {
             r.setForeground(sel && i >= 0 ? l.getSelectionForeground() : l.getForeground());
             return r;
         });
-        signer.addActionListener(e -> {
-            KeyInfo k = (KeyInfo) signer.getSelectedItem();
-            signerPassField.setVisible(k != null && k.passphraseProtected());
-            Ui.refresh(side);
-        });
+        signer.addActionListener(e -> askSignerPass());
         filter.putClientProperty("JTextField.placeholderText", "Find a key");
         filter.getAccessibleContext().setAccessibleName("Find a key");
         filter.getDocument().addDocumentListener(onChange(this::fillPeople));
@@ -147,8 +143,15 @@ final class WritePage extends JPanel implements MainWindow.Page {
             side.put(armor).put(Ui.hint("Larger, but survives being pasted into a message."));
         }
         side.end();
+        askSignerPass(); // Filling the list with "Do not sign" first does not count as a selection.
         fillPeople();
         judge();
+    }
+
+    private void askSignerPass() {
+        KeyInfo k = (KeyInfo) signer.getSelectedItem();
+        signerPassField.setVisible(k != null && k.passphraseProtected());
+        Ui.refresh(side);
     }
 
     private void fillPeople() {

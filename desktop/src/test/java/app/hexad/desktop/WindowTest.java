@@ -171,6 +171,8 @@ class WindowTest {
         click("Encrypt");
         // The navigation button and the action share the name, so the action is found by being on the page.
         edt(() -> { w.go("Encrypt"); return null; });
+        assertEquals(null, look(c -> c instanceof javax.swing.JPasswordField
+            && "Passphrase of the signing key".equals(c.getAccessibleContext().getAccessibleName())));
         type("Text to encrypt", "Grüße, 世界");
         click(ring.get(eve.fingerprint()).name());
         see("These recipients have classical keys");
