@@ -76,6 +76,8 @@ Secret keys are locked with the passphrase (Argon2id and AES-256-OCB) unless you
 - Android: the Android SDK with platform 36 (`ANDROID_HOME`), Gradle 9.6 (path in `GRADLE9`), and for a signed APK
   `HEXAD_SIGNING`, the path of a properties file with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`
 
+If Maven Central answers with error 429, it limits downloads from your address; wait and run the command again.
+
 An Android update installs over an older one only if it is signed with the same key. Keep that key safe and out of
 the repository.
 
@@ -90,6 +92,7 @@ the repository.
 | `xvfb-run gradle :desktop:test` | the desktop window |
 | `xvfb-run windows/test.sh` | installer, programs and uninstaller under Wine |
 | `android/test.sh` | the Android screens in Robolectric |
+| `android/device-test.py` | the dialogs on an emulator; deletes the app's data |
 
 ## Layout
 

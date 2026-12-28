@@ -32,15 +32,17 @@ final class Cli {
           generate PROFILE "NAME <EMAIL>"    PROFILE: mldsa65, mldsa87, slhdsa128s, slhdsa128f, slhdsa256s, curve25519
           import FILE                        add keys
           list                               show the keyring
-          export FINGERPRINT                 write the public key
-          export-secret FINGERPRINT          write the secret key (still protected by its passphrase)
-          passphrase FINGERPRINT             change the passphrase of a secret key
-          encrypt FILE --to FINGERPRINT ...  encrypt; --sign FINGERPRINT also signs; --password also allows a password
+          export KEY                         write the public key
+          export-secret KEY                  write the secret key (still protected by its passphrase)
+          passphrase KEY                     change the passphrase of a secret key
+          encrypt FILE --to KEY ...          encrypt; --sign KEY also signs; --password also allows a password
           decrypt FILE                       decrypt and check signatures
-          sign FILE --sign FINGERPRINT       write a separate signature
-          clearsign FILE --sign FINGERPRINT  sign text that stays readable
+          sign FILE --sign KEY               write a separate signature
+          clearsign FILE --sign KEY          sign text that stays readable
           verify SIGNATURE FILE              check a separate signature
           verify FILE                        check a readable signed text
+
+        KEY is a fingerprint or part of a name, as long as it fits only one key.
 
           --out FILE               write here instead of to the screen
           --binary                 no text armor
@@ -145,7 +147,7 @@ final class Cli {
     }
 
     private String signer() {
-        if (signer == null) throw new IllegalArgumentException("Say who signs with --sign FINGERPRINT.");
+        if (signer == null) throw new IllegalArgumentException("Say who signs with --sign KEY.");
         return signer;
     }
 
@@ -163,6 +165,8 @@ final class Cli {
         Keyring ring = new Keyring(home);
         Engine engine = new Engine(ring);
         if (askPassword && password == null) password = ask("Message password");
+        if (signer != null) signer = ring.find(signer).fingerprint();
+        for (int i = 0; i < to.size(); i++) to.set(i, ring.find(to.get(i)).fingerprint());
         switch (cmd) {
             case "generate" -> {
                 KeyProfile p = KeyProfile.fromId(arg(1, "key type"));
@@ -174,7 +178,7 @@ final class Cli {
                 System.out.println(ring.generate(p, uid, keyPass, null).fingerprint());
             }
             case "passphrase" -> {
-                String f = arg(1, "fingerprint");
+                String f = ring.find(arg(1, "key")).fingerprint();
                 char[] old = ring.get(f).passphraseProtected() ? keyPass() : null;
                 ring.changePassphrase(f, old, newPass == null ? askNew() : newPass);
             }
@@ -190,13 +194,23 @@ final class Cli {
                         + (k.postQuantum() ? "post-quantum" : "classical") + "  " + k.name());
                 }
             }
-            case "export" -> write(ring.exportPublic(arg(1, "fingerprint")).getBytes(StandardCharsets.US_ASCII));
+            case "export" -> write(ring.exportPublic(ring.find(arg(1, "key")).fingerprint()).getBytes(StandardCharsets.US_ASCII));
             case "export-secret" ->
-                write(ring.exportSecret(arg(1, "fingerprint")).getBytes(StandardCharsets.US_ASCII));
+                write(ring.exportSecret(ring.find(arg(1, "key")).fingerprint()).getBytes(StandardCharsets.US_ASCII));
             case "encrypt" -> {
                 File f = new File(arg(1, "file"));
-                try (InputStream in = new FileInputStream(f); OutputStream o = output()) {
-                    engine.encrypt(in, o, to, password, signer, signerPass(ring), f.getName(), !binary);
+                char[] pass = signerPass(ring);
+                // Written beside the target and renamed at the end, so a failure leaves nothing half done.
+                Path part = out == null ? null
+                    : Files.createTempFile(out.getAbsoluteFile().getParentFile().toPath(), "hexad", ".part");
+                try {
+                    try (InputStream in = new FileInputStream(f);
+                         OutputStream o = part == null ? output() : new java.io.BufferedOutputStream(Files.newOutputStream(part))) {
+                        engine.encrypt(in, o, to, password, signer, pass, f.getName(), !binary);
+                    }
+                    if (part != null) Files.move(part, out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } finally {
+                    if (part != null) Files.deleteIfExists(part);
                 }
             }
             case "decrypt" -> { return decrypt(engine, err); }

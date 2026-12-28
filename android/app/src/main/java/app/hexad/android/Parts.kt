@@ -285,8 +285,10 @@ fun Form(model: Model, title: String, ok: String, onClose: () -> Unit, submit: (
             securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
         title = { Text(title) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                body()
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) { body() }
+                // Outside the scrolling part, so that it is always in view.
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let { Note(Tone.BAD, it) }
             }

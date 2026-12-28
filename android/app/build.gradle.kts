@@ -48,6 +48,8 @@ android {
         unitTests.all {
             it.maxHeapSize = "3g"
             it.systemProperty("hexad.shots", System.getenv("HEXAD_SHOTS") ?: "")
+            // Another address for Robolectric's Android files, if Maven Central limits downloads.
+            System.getenv("ROBOLECTRIC_REPO")?.let { url -> it.systemProperty("robolectric.dependency.repo.url", url) }
             it.systemProperty("robolectric.graphicsMode", "NATIVE")
         }
     }

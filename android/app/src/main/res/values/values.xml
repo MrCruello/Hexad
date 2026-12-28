@@ -1,8 +1,5 @@
 <resources>
     <string name="app_name">Hexad</string>
     <color name="brand">#1D4E89</color>
-    <style name="Theme.Hexad" parent="android:Theme.DeviceDefault.DayNight" >
-        <item name="android:windowActionBar">false</item>
-        <item name="android:windowNoTitle">true</item>
-    </style>
+    <style name="Theme.Hexad" parent="android:Theme.DeviceDefault.Light.NoActionBar" />
 </resources>
