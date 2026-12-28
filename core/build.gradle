@@ -1,0 +1,17 @@
+plugins { id 'java-library' }
+group = 'app.hexad'
+version = '1.0.0'
+java { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+tasks.withType(JavaCompile).configureEach { options.release = 17; options.encoding = 'UTF-8' }
+dependencies {
+    api 'org.bouncycastle:bcpg-jdk18on:1.87'
+    api 'org.bouncycastle:bcprov-jdk18on:1.87'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+test {
+    useJUnitPlatform()
+    systemProperty 'junit.jupiter.execution.parallel.enabled', 'true'
+    systemProperty 'junit.jupiter.execution.parallel.config.strategy', 'fixed'
+    systemProperty 'junit.jupiter.execution.parallel.config.fixed.parallelism', '3'
+    maxHeapSize = '4500m'; maxParallelForks = 2; testLogging { events 'failed'; exceptionFormat 'full' } }
