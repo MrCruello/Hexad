@@ -17,15 +17,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
-import org.bouncycastle.bcpg.AEADAlgorithmTags;
 import org.bouncycastle.bcpg.AEADEncDataPacket;
 import org.bouncycastle.bcpg.HashAlgorithmTags;
 import org.bouncycastle.bcpg.KeyIdentifier;
 import org.bouncycastle.bcpg.SymmetricEncIntegrityPacket;
 import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags;
-import org.bouncycastle.bcpg.sig.Features;
-import org.bouncycastle.bcpg.sig.PreferredAEADCiphersuites;
-import org.bouncycastle.bcpg.sig.PreferredAlgorithms;
 import org.bouncycastle.openpgp.IntegrityProtectedInputStream;
 import org.bouncycastle.openpgp.PGPCompressedData;
 import org.bouncycastle.openpgp.PGPEncryptedData;
@@ -91,7 +87,6 @@ public final class Engine {
         try {
             OpenPGPMessageGenerator gen = Pgp.API.signAndOrEncryptMessage().setArmored(armor);
             List<OpenPGPCertificate> certs = new ArrayList<>();
-            boolean allPq = true;
             for (String r : new LinkedHashSet<>(recipients)) {
                 OpenPGPCertificate c = ring.cert(r);
                 KeyInfo info = ring.info(c);
@@ -101,13 +96,10 @@ public final class Engine {
                         : info.status().name().toLowerCase(java.util.Locale.ROOT)) + ".");
                 }
                 certs.add(c);
-                for (OpenPGPComponentKey k : Pgp.encryptionKeys(c)) {
-                    gen.addEncryptionCertificate(k);
-                    allPq &= Algorithms.isPostQuantumKem(k.getAlgorithm());
-                }
+                for (OpenPGPComponentKey k : Pgp.encryptionKeys(c)) gen.addEncryptionCertificate(k);
             }
             if (usePassword) gen.addEncryptionPassphrase(password.clone());
-            MessageEncryptionMechanism how = negotiate(certs, allPq && !certs.isEmpty());
+            MessageEncryptionMechanism how = Suite.negotiate(certs).mechanism();
             gen.setPublicKeyBasedEncryptionNegotiator(new OpenPGPEncryptionNegotiator() {
                 @Override public MessageEncryptionMechanism negotiateEncryption(OpenPGPMessageGenerator g) { return how; }
             });
@@ -122,32 +114,6 @@ public final class Engine {
         } catch (PGPException | IOException | RuntimeException e) {
             throw Pgp.wrap("Could not encrypt", e);
         }
-    }
-
-    /** AEAD (SEIPDv2) when every recipient supports it, otherwise SEIPDv1; AES-256 whenever they accept it. */
-    private static MessageEncryptionMechanism negotiate(List<OpenPGPCertificate> certs, boolean allPostQuantum) {
-        boolean aead = true;
-        boolean aeadAes256 = true;
-        boolean aes256 = true;
-        for (OpenPGPCertificate c : certs) {
-            OpenPGPComponentKey p = c.getPrimaryKey();
-            Features f = p.getFeatures();
-            aead &= f != null && f.supportsSEIPDv2();
-            PreferredAEADCiphersuites suites = p.getAEADCipherSuitePreferences();
-            aeadAes256 &= suites != null && Arrays.stream(suites.getAlgorithms()).anyMatch(
-                s -> s.getSymmetricAlgorithm() == SymmetricKeyAlgorithmTags.AES_256
-                    && s.getAeadAlgorithm() == AEADAlgorithmTags.OCB);
-            PreferredAlgorithms sym = p.getSymmetricCipherPreferences();
-            aes256 &= sym != null && Arrays.stream(sym.getPreferences())
-                .anyMatch(a -> a == SymmetricKeyAlgorithmTags.AES_256);
-        }
-        // RFC 9980 requires AES-256 support from every implementation of the post-quantum algorithms.
-        if (aead) {
-            return MessageEncryptionMechanism.aead(aeadAes256 || allPostQuantum
-                ? SymmetricKeyAlgorithmTags.AES_256 : SymmetricKeyAlgorithmTags.AES_128, AEADAlgorithmTags.OCB);
-        }
-        return MessageEncryptionMechanism.integrityProtected(aes256 || allPostQuantum
-            ? SymmetricKeyAlgorithmTags.AES_256 : SymmetricKeyAlgorithmTags.AES_128);
     }
 
     private static SignatureParameters.Callback sha512() {
@@ -529,18 +495,8 @@ public final class Engine {
 
     /** Whether a key says it accepts the encryption a message uses (RFC 9580, section 12.2; RFC 9980, section 7.1). */
     private static boolean lists(OpenPGPCertificate c, PGPSessionKeyEncryptedData enc, int cipher) {
-        OpenPGPComponentKey p = c.getPrimaryKey();
-        boolean pq = c.getKeys().stream().anyMatch(k -> Algorithms.isPostQuantum(k.getAlgorithm()));
-        boolean implicit = cipher == SymmetricKeyAlgorithmTags.AES_128 || pq && cipher == SymmetricKeyAlgorithmTags.AES_256;
-        if (enc.getEncData() instanceof SymmetricEncIntegrityPacket s
-            && s.getVersion() == SymmetricEncIntegrityPacket.VERSION_2) {
-            if (implicit && s.getAeadAlgorithm() == AEADAlgorithmTags.OCB) return true;
-            PreferredAEADCiphersuites suites = p.getAEADCipherSuitePreferences();
-            return suites != null && Arrays.stream(suites.getAlgorithms()).anyMatch(
-                a -> a.getSymmetricAlgorithm() == cipher && a.getAeadAlgorithm() == s.getAeadAlgorithm());
-        }
-        PreferredAlgorithms sym = p.getSymmetricCipherPreferences();
-        return implicit || sym != null && Arrays.stream(sym.getPreferences()).anyMatch(a -> a == cipher);
+        return Suite.accepts(c, cipher, enc.getEncData() instanceof SymmetricEncIntegrityPacket s
+            && s.getVersion() == SymmetricEncIntegrityPacket.VERSION_2 ? s.getAeadAlgorithm() : 0);
     }
 
     private static void drain(InputStream in) throws IOException {

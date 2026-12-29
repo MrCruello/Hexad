@@ -12,9 +12,8 @@ use pgp::{
         decrypt_session_key_with_password,
     },
     crypto::{
-        aead::{AeadAlgorithm, ChunkSize},
+        aead::ChunkSize,
         hash::HashAlgorithm,
-        sym::SymmetricKeyAlgorithm,
     },
     packet::{ProtectedDataConfig, Signature, SignatureType, SymEncryptedProtectedDataConfig},
     ser::Serialize,
@@ -27,6 +26,7 @@ use crate::{
     keys::{self, Key, KeyInfo, Keyring, armor, hash, hex},
     packets,
     policy::{self, Part, SigStatus},
+    suite::{self, cipher_name},
 };
 
 /// The most a message may expand to. The browser build keeps everything in memory.
@@ -276,9 +276,10 @@ impl Keyring {
         if certs.is_empty() && password.is_empty() {
             return finish!(plain);
         }
-        let (aead, cipher) = negotiate(&certs);
-        if aead {
-            let mut b = plain.seipd_v2(&mut rng, cipher, AeadAlgorithm::Ocb, ChunkSize::C64KiB);
+        let suite = suite::negotiate(&certs.iter().map(|c| &c.public).collect::<Vec<_>>());
+        let cipher = suite.cipher;
+        if let Some(mode) = suite.mode {
+            let mut b = plain.seipd_v2(&mut rng, cipher, mode, ChunkSize::C64KiB);
             recipients!(b);
             if !password.is_empty() {
                 let s2k = StringToKey::new_argon2(&mut rng, 3, 4, 16);
@@ -556,7 +557,7 @@ impl Keyring {
             _ => session.sym_algorithm().map(|a| (a, None)),
         };
         if let (Some(k), Some((cipher, mode))) = (opener, used) {
-            if !lists(k, cipher, mode) {
+            if !suite::accepts(&k.public, cipher, mode) {
                 w.out.warnings.push(format!(
                     "The sender used {} in a way your key does not say it accepts.",
                     cipher_name(cipher)
@@ -688,52 +689,4 @@ fn wrong_password_or(w: &Walk, e: impl std::fmt::Display) -> Fail {
     } else {
         broken(e)
     }
-}
-
-fn cipher_name(a: SymmetricKeyAlgorithm) -> String {
-    match a {
-        SymmetricKeyAlgorithm::AES128 => "AES-128".into(),
-        SymmetricKeyAlgorithm::AES192 => "AES-192".into(),
-        SymmetricKeyAlgorithm::AES256 => "AES-256".into(),
-        SymmetricKeyAlgorithm::Camellia128 => "Camellia-128".into(),
-        SymmetricKeyAlgorithm::Camellia192 => "Camellia-192".into(),
-        SymmetricKeyAlgorithm::Camellia256 => "Camellia-256".into(),
-        SymmetricKeyAlgorithm::Twofish => "Twofish".into(),
-        other => format!("cipher {}", u8::from(other)),
-    }
-}
-
-/// Whether a key says it accepts the encryption a message uses (RFC 9580, section 12.2; RFC 9980, section 7.1).
-fn lists(k: &Key, cipher: SymmetricKeyAlgorithm, mode: Option<AeadAlgorithm>) -> bool {
-    let c = &k.public;
-    let pq = std::iter::once(c.primary_key.algorithm())
-        .chain(c.public_subkeys.iter().map(|s| s.key.algorithm()))
-        .any(|a| policy::is_pq_kem(a) || policy::is_pq_sig(a));
-    let implicit = cipher == SymmetricKeyAlgorithm::AES128 || pq && cipher == SymmetricKeyAlgorithm::AES256;
-    let sig = policy::primary_self_sig(c, policy::now());
-    match mode {
-        Some(m) => {
-            implicit && m == AeadAlgorithm::Ocb || sig.is_some_and(|s| s.preferred_aead_algs().contains(&(cipher, m)))
-        }
-        None => implicit || sig.is_some_and(|s| s.preferred_symmetric_algs().contains(&cipher)),
-    }
-}
-
-/// AEAD (SEIPDv2) when every recipient supports it, otherwise SEIPDv1; AES-256 whenever they accept it.
-fn negotiate(certs: &[&Key]) -> (bool, SymmetricKeyAlgorithm) {
-    let mut aead = true;
-    let mut aead256 = true;
-    let mut aes256 = true;
-    // RFC 9980 requires AES-256 support from every implementation of the post-quantum algorithms.
-    let all_pq = !certs.is_empty() && certs.iter().all(|c| c.info(false).post_quantum_encryption);
-    for c in certs {
-        let sig = policy::primary_self_sig(&c.public, policy::now());
-        aead &= sig.and_then(|s| s.features()).is_some_and(|f| f.seipd_v2());
-        aead256 &= sig.is_some_and(|s| {
-            s.preferred_aead_algs().contains(&(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb))
-        });
-        aes256 &= sig.is_some_and(|s| s.preferred_symmetric_algs().contains(&SymmetricKeyAlgorithm::AES256));
-    }
-    let strong = all_pq || if aead { aead256 } else { aes256 };
-    (aead, if strong { SymmetricKeyAlgorithm::AES256 } else { SymmetricKeyAlgorithm::AES128 })
 }

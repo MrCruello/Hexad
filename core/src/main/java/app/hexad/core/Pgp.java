@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 
+import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
 import org.bouncycastle.openpgp.PGPSignature;
@@ -168,6 +169,27 @@ final class Pgp {
             at = stop;
         }
         return out;
+    }
+
+    /** Everything stored about a key. Unlike BouncyCastle's encoding of a public key, it keeps private certifications. */
+    static byte[] bytes(OpenPGPCertificate c) throws IOException {
+        return c instanceof OpenPGPKey ? c.getEncoded() : c.getPGPPublicKeyRing().getEncoded(false);
+    }
+
+    static String armor(byte[] data, String comment) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ArmoredOutputStream.Builder b = ArmoredOutputStream.builder().clearHeaders().enableCRC(false);
+        if (comment != null) b.addComment(comment);
+        try (ArmoredOutputStream a = b.build(out)) {
+            a.write(data);
+        }
+        return new String(out.toByteArray(), StandardCharsets.US_ASCII);
+    }
+
+    /** The text of a name, or null if it is not valid UTF-8 and so cannot be written back unchanged. */
+    static String utf8(byte[] b) {
+        String s = new String(b, StandardCharsets.UTF_8);
+        return java.util.Arrays.equals(s.getBytes(StandardCharsets.UTF_8), b) ? s : null;
     }
 
     /** Names come from strangers. Control and text-direction characters could make one look like another. */

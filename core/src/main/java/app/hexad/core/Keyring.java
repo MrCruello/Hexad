@@ -22,31 +22,19 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
-import org.bouncycastle.bcpg.AEADAlgorithmTags;
-import org.bouncycastle.bcpg.BCPGObject;
-import org.bouncycastle.bcpg.KeyIdentifier;
-import org.bouncycastle.bcpg.PublicKeyPacket;
-import org.bouncycastle.bcpg.S2K;
-import org.bouncycastle.bcpg.SecretKeyPacket;
-import org.bouncycastle.bcpg.SecretSubkeyPacket;
-import org.bouncycastle.bcpg.SignatureSubpacketTags;
-import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags;
+import org.bouncycastle.bcpg.BCPGInputStream;
+import org.bouncycastle.bcpg.PacketTags;
+import org.bouncycastle.bcpg.SignaturePacket;
 import org.bouncycastle.bcpg.sig.RevocationReasonTags;
 import org.bouncycastle.openpgp.PGPException;
-import org.bouncycastle.openpgp.PGPPrivateKey;
 import org.bouncycastle.openpgp.PGPPublicKey;
 import org.bouncycastle.openpgp.PGPPublicKeyRing;
 import org.bouncycastle.openpgp.PGPSecretKey;
 import org.bouncycastle.openpgp.PGPSecretKeyRing;
 import org.bouncycastle.openpgp.PGPSignature;
-import org.bouncycastle.openpgp.PGPSignatureSubpacketGenerator;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate.OpenPGPComponentKey;
 import org.bouncycastle.openpgp.api.OpenPGPKey;
-import org.bouncycastle.openpgp.api.OpenPGPKeyGenerator;
-import org.bouncycastle.openpgp.api.SignatureParameters;
-import org.bouncycastle.openpgp.operator.PBESecretKeyEncryptor;
-import org.bouncycastle.openpgp.operator.bc.BcAEADSecretKeyEncryptorBuilder;
 import org.bouncycastle.util.encoders.Hex;
 
 /**
@@ -151,16 +139,12 @@ public final class Keyring {
     static KeyInfo describe(OpenPGPCertificate c, boolean verified) {
         Date now = new Date();
         List<String> uids = new ArrayList<>();
-        for (OpenPGPCertificate.OpenPGPUserId u : c.getValidUserIds(now)) uids.add(Pgp.displaySafe(u.getUserId()));
-        if (uids.isEmpty()) {
-            for (OpenPGPCertificate.OpenPGPUserId u : c.getAllUserIds()) {
-                try {
-                    if (u.getLatestSelfSignature() != null) uids.add(Pgp.displaySafe(u.getUserId()));
-                } catch (RuntimeException ignored) {
-                    // A user ID whose binding cannot be evaluated is not shown.
-                }
-            }
+        List<String> gone = new ArrayList<>();
+        for (KeyStructure.Name n : KeyStructure.names(c, List.of(), now, new int[2])) {
+            if (n.status().equals("VALID")) uids.add(n.text());
+            else if (n.status().equals("REVOKED")) gone.add(n.text());
         }
+        if (uids.isEmpty()) uids.addAll(gone);
         List<OpenPGPComponentKey> enc = Pgp.encryptionKeys(c);
         OpenPGPComponentKey sign = Pgp.signingKey(c);
         List<KeyInfo.SubkeyInfo> subs = new ArrayList<>();
@@ -170,13 +154,9 @@ public final class Keyring {
             subs.add(new KeyInfo.SubkeyInfo(fpr(k.getPGPPublicKey()), Algorithms.name(k.getAlgorithm()), s, e,
                 Algorithms.isPostQuantum(k.getAlgorithm()), k.isBoundAt(now)));
         }
-        Date expires = null;
-        try { expires = c.getExpirationTime(); } catch (RuntimeException ignored) { /* none stated */ }
-        KeyInfo.Status status;
-        if (Pgp.isRevoked(c.getPrimaryKey(), now)) status = KeyInfo.Status.REVOKED;
-        else if (expires != null && !expires.after(now)) status = KeyInfo.Status.EXPIRED;
-        else if (!c.getPrimaryKey().isBoundAt(now)) status = KeyInfo.Status.INVALID;
-        else status = KeyInfo.Status.VALID;
+        PGPSignature main = SelfSigs.main(c.getPrimaryKey().getPGPPublicKey(), now);
+        Date expires = SelfSigs.expiry(c.getPrimaryKey().getPGPPublicKey(), main);
+        KeyInfo.Status status = KeyStructure.status(c, now, main);
         boolean usable = status == KeyInfo.Status.VALID;
         boolean isSecret = c instanceof OpenPGPKey;
         boolean locked = isSecret && ((OpenPGPKey) c).getSecretKeys().values().stream()
@@ -190,29 +170,14 @@ public final class Keyring {
 
     // ---- changing ------------------------------------------------------------------------------------------
 
-    /** Creates a v6 key. An empty passphrase leaves the secret key unprotected; callers must confirm that. */
+    /** Creates a key. An empty passphrase leaves the secret key unprotected; callers must confirm that. */
     public KeyInfo generate(KeyProfile profile, String userId, char[] passphrase, Date expires)
         throws HexadException {
         if (userId == null || userId.isBlank()) {
             throw new HexadException(HexadException.Kind.INVALID_INPUT, "Enter a name or email address for the key.");
         }
         try {
-            // Dated two seconds back so that the signature replacing BouncyCastle's own is newer without waiting.
-            OpenPGPKeyGenerator g = Pgp.API.generateKey(new Date(System.currentTimeMillis() / 1000 * 1000 - 2000));
-            OpenPGPKeyGenerator.WithPrimaryKey k;
-            String uid = userId.trim();
-            switch (profile) {
-                case MLDSA65: k = g.mlDsa65Ed25519MlKem768X25519Key(uid); break;
-                case MLDSA87: k = g.mlDsa87Ed448MlKem1024X448Key(uid); break;
-                case SLHDSA128S: k = g.slhDsaShake128sMlKem768X25519Key(uid); break;
-                case SLHDSA128F: k = g.slhDsaShake128fMlKem768X25519Key(uid); break;
-                case SLHDSA256S: k = g.slhDsaShake256sMlKem1024X448Key(uid); break;
-                default: k = g.ed25519x25519Key(uid);
-            }
-            OpenPGPKey key = k.build();
-            // Always: BouncyCastle otherwise lets every new key expire after five years.
-            key = withExpiry(key, null, expires);
-            key = relock(key, null, passphrase);
+            OpenPGPKey key = KeyEditor.create(profile, userId.trim(), passphrase, expires);
             put(key);
             setVerified(fpr(key), true);
             return get(fpr(key));
@@ -223,28 +188,21 @@ public final class Keyring {
 
     /** Adds every key found in armored or binary data. Keys already present are merged. */
     public List<KeyInfo> importKeys(InputStream in) throws HexadException {
-        byte[] data;
-        try {
-            data = Pgp.readLimited(in, MAX_IMPORT);
-        } catch (IOException e) {
-            throw new HexadException(HexadException.Kind.INVALID_INPUT, "Could not read the key data.", e);
-        }
         List<KeyInfo> added = new ArrayList<>();
+        List<byte[]> revocations = new ArrayList<>();
+        List<OpenPGPCertificate> found = parse(in, revocations);
         try {
-            for (byte[] block : Pgp.armorBlocks(data)) {
-                for (OpenPGPCertificate c : Pgp.API.readKeyOrCertificate()
-                        .parseKeysOrCertificates(Packets.open(new ByteArrayInputStream(block)))) {
-                    if (c instanceof OpenPGPKey) Rules.checkSecret((OpenPGPKey) c);
-                    if (describe(c, false).status() == KeyInfo.Status.INVALID) {
-                        throw new HexadException(HexadException.Kind.DAMAGED,
-                            "The key " + fpr(c).substring(0, 16) + " has no valid self-signature, so it was not added.");
-                    }
-                    added.add(put(merge(c)));
+            for (OpenPGPCertificate c : found) {
+                if (c instanceof OpenPGPKey) Rules.checkSecret((OpenPGPKey) c);
+                if (describe(c, false).status() == KeyInfo.Status.INVALID) {
+                    throw new HexadException(HexadException.Kind.DAMAGED,
+                        "The key " + fpr(c).substring(0, 16) + " has no valid self-signature, so it was not added.");
                 }
             }
+            for (OpenPGPCertificate c : found) added.add(put(merge(withoutForeignPrivate(c))));
+            for (byte[] r : revocations) added.add(applyRevocation(r));
         } catch (IOException | PGPException | RuntimeException e) {
-            throw new HexadException(HexadException.Kind.DAMAGED, "The key data is damaged or not supported: "
-                + Pgp.reason(e), e);
+            throw damaged(e);
         }
         if (added.isEmpty()) {
             throw new HexadException(HexadException.Kind.INVALID_INPUT, "No OpenPGP key was found in that data.");
@@ -252,26 +210,119 @@ public final class Keyring {
         return added;
     }
 
+    private static HexadException damaged(Exception e) {
+        return new HexadException(HexadException.Kind.DAMAGED, "The key data is damaged or not supported: " + Pgp.reason(e), e);
+    }
+
+    private static List<OpenPGPCertificate> parse(InputStream in, List<byte[]> revocations) throws HexadException {
+        byte[] data;
+        try {
+            data = Pgp.readLimited(in, MAX_IMPORT);
+        } catch (IOException e) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "Could not read the key data.", e);
+        }
+        List<OpenPGPCertificate> out = new ArrayList<>();
+        try {
+            for (byte[] block : Pgp.armorBlocks(data)) {
+                byte[] raw = Pgp.readLimited(Packets.open(new ByteArrayInputStream(block)), MAX_IMPORT);
+                if (isRevocation(raw)) revocations.add(raw);
+                else out.addAll(Pgp.API.readKeyOrCertificate().parseKeysOrCertificates(new ByteArrayInputStream(raw)));
+            }
+        } catch (IOException | RuntimeException e) {
+            throw damaged(e);
+        }
+        return out;
+    }
+
+    /** Whether data is nothing but a revocation, with or without the primary key it is for. */
+    private static boolean isRevocation(byte[] raw) throws IOException {
+        BCPGInputStream in = new BCPGInputStream(new ByteArrayInputStream(raw));
+        boolean any = false;
+        for (int n = 0, tag; (tag = in.nextPacketTag()) >= 0; n++) {
+            if (tag == PacketTags.PUBLIC_KEY && n == 0) {
+                in.readPacket();
+            } else if (tag == PacketTags.SIGNATURE) {
+                if (((SignaturePacket) in.readPacket()).getSignatureType() != PGPSignature.KEY_REVOCATION) return false;
+                any = true;
+            } else return false;
+        }
+        return any;
+    }
+
+    private synchronized KeyInfo applyRevocation(byte[] raw) throws IOException, PGPException, HexadException {
+        BCPGInputStream in = new BCPGInputStream(new ByteArrayInputStream(raw));
+        String who = null;
+        for (int tag; (tag = in.nextPacketTag()) >= 0; ) {
+            if (tag != PacketTags.SIGNATURE) { in.readPacket(); continue; }
+            PGPSignature s = new PGPSignature(in);
+            for (OpenPGPCertificate c : keys.values()) {
+                PGPPublicKey p = c.getPrimaryKey().getPGPPublicKey();
+                if (!SelfSigs.from(s, p)) continue;
+                if (!SelfSigs.correct(s, p, x -> x.verifyCertification(p))) {
+                    throw new HexadException(HexadException.Kind.DAMAGED, "That revocation was not made by the key it names.");
+                }
+                return put(withPublic(c, PGPPublicKey.addCertification(p, s)));
+            }
+            if (!s.getKeyIdentifiers().isEmpty()) who = s.getKeyIdentifiers().get(0).toString();
+        }
+        throw new HexadException(HexadException.Kind.NO_KEY, "This revokes a key you do not have"
+            + (who == null ? "" : " (" + who + ")") + ". Import that key first.");
+    }
+
+    /** Private certifications only count here if one of your own keys made them (RFC 9580, section 5.2.3.19). */
+    private synchronized OpenPGPCertificate withoutForeignPrivate(OpenPGPCertificate c) {
+        return filterPrivate(c, s -> keys.values().stream().anyMatch(
+            k -> k instanceof OpenPGPKey && SelfSigs.from(s, k.getPrimaryKey().getPGPPublicKey())));
+    }
+
+    private static OpenPGPCertificate filterPrivate(OpenPGPCertificate c, java.util.function.Predicate<PGPSignature> keep) {
+        PGPPublicKey p = c.getPrimaryKey().getPGPPublicKey();
+        PGPPublicKey q = p;
+        for (byte[] id : SelfSigs.names(p)) {
+            for (java.util.Iterator<PGPSignature> it = p.getSignaturesForID(id); it.hasNext(); ) {
+                PGPSignature s = it.next();
+                if (s.getHashedSubPackets() == null || s.getHashedSubPackets().isExportable() || keep.test(s)) continue;
+                PGPPublicKey less = PGPPublicKey.removeCertification(q, id, s);
+                if (less != null) q = less;
+            }
+        }
+        return q == p ? c : withPublic(c, q);
+    }
+
     private synchronized OpenPGPCertificate merge(OpenPGPCertificate incoming) throws PGPException, IOException {
         OpenPGPCertificate old = keys.get(fpr(incoming));
         if (old == null) return incoming;
-        OpenPGPCertificate joined = OpenPGPCertificate.join(publicOf(old), publicOf(incoming));
-        // Existing secret material wins, so importing can never swap out a secret key you already hold.
-        OpenPGPKey secret = old instanceof OpenPGPKey ? (OpenPGPKey) old
-            : incoming instanceof OpenPGPKey ? (OpenPGPKey) incoming : null;
-        if (secret == null) return joined;
-        PGPPublicKeyRing pub = (PGPPublicKeyRing) joined.getPGPKeyRing();
-        return new OpenPGPKey(PGPSecretKeyRing.replacePublicKeys(secret.getPGPSecretKeyRing(), pub), Pgp.IMPL);
+        PGPPublicKeyRing joined = PGPPublicKeyRing.join(old.getPGPPublicKeyRing(), incoming.getPGPPublicKeyRing());
+        // Existing secret material wins, so importing can never swap out a secret part you already hold.
+        List<PGPSecretKey> secrets = new ArrayList<>();
+        List<PGPPublicKey> open = new ArrayList<>();
+        for (PGPPublicKey k : joined) {
+            PGPSecretKey s = null;
+            for (OpenPGPCertificate c : List.of(old, incoming)) {
+                if (s == null && c instanceof OpenPGPKey) s = ((OpenPGPKey) c).getPGPSecretKeyRing().getSecretKey(k.getFingerprint());
+            }
+            if (s == null) open.add(k);
+            else secrets.add(PGPSecretKey.replacePublicKey(s, k));
+        }
+        if (secrets.isEmpty()) return new OpenPGPCertificate(joined, Pgp.IMPL);
+        PGPSecretKeyRing ring = new PGPSecretKeyRing(secrets);
+        for (PGPPublicKey k : open) ring = PGPSecretKeyRing.insertOrReplacePublicKey(ring, k);
+        return new OpenPGPKey(ring, Pgp.IMPL);
     }
 
     static OpenPGPCertificate publicOf(OpenPGPCertificate c) {
         return new OpenPGPCertificate(c.getPGPPublicKeyRing(), Pgp.IMPL);
     }
 
+    /** Without certifications that are private to this device. */
+    private OpenPGPCertificate shared(String fingerprint) throws HexadException {
+        return filterPrivate(cert(fingerprint), s -> false);
+    }
+
     /** Armored public key. */
     public String exportPublic(String fingerprint) throws HexadException {
         try {
-            return publicOf(cert(fingerprint)).toAsciiArmoredString();
+            return publicOf(shared(fingerprint)).toAsciiArmoredString();
         } catch (IOException e) {
             throw Pgp.wrap("Could not export the key", e);
         }
@@ -280,7 +331,8 @@ public final class Keyring {
     /** Armored secret key, still protected by its passphrase. */
     public String exportSecret(String fingerprint) throws HexadException {
         try {
-            return secret(fingerprint).toAsciiArmoredString();
+            secret(fingerprint);
+            return shared(fingerprint).toAsciiArmoredString();
         } catch (IOException e) {
             throw Pgp.wrap("Could not export the key", e);
         }
@@ -288,7 +340,7 @@ public final class Keyring {
 
     public byte[] exportPublicBinary(String fingerprint) throws HexadException {
         try {
-            return publicOf(cert(fingerprint)).getEncoded();
+            return publicOf(shared(fingerprint)).getEncoded();
         } catch (IOException e) {
             throw Pgp.wrap("Could not export the key", e);
         }
@@ -297,8 +349,10 @@ public final class Keyring {
     /** Every key as armored text. Any version of Hexad can restore it with {@link #importKeys}. */
     public String backup() throws HexadException {
         StringBuilder sb = new StringBuilder();
-        for (KeyInfo k : list()) {
-            sb.append(k.secret() ? exportSecret(k.fingerprint()) : exportPublic(k.fingerprint())).append('\n');
+        try {
+            for (KeyInfo k : list()) sb.append(Pgp.armor(Pgp.bytes(cert(k.fingerprint())), k.name())).append('\n');
+        } catch (IOException e) {
+            throw Pgp.wrap("Could not export the keys", e);
         }
         return sb.toString();
     }
@@ -330,138 +384,196 @@ public final class Keyring {
         OpenPGPKey key = secret(fingerprint);
         checkPassphrase(key, oldPass);
         try {
-            return put(relock(key, oldPass, newPass));
+            return put(KeyEditor.relock(key, oldPass, newPass));
         } catch (PGPException | IOException e) {
             throw Pgp.wrap("Could not change the passphrase", e);
         }
     }
 
-    /**
-     * Returns a copy with every secret part protected by {@code newPass} using Argon2id and AES-256-OCB, or
-     * unprotected if that is empty.
-     *
-     * <p>The packets are put together here because BouncyCastle 1.87 leaves a SHA-1 checksum inside the AEAD
-     * plaintext. RFC 9580, section 5.5.3 has none there, and stricter programs then refuse to open the key.
-     */
-    private static OpenPGPKey relock(OpenPGPKey key, char[] oldPass, char[] newPass)
-        throws PGPException, IOException, HexadException {
-        boolean protect = newPass != null && newPass.length > 0;
-        PGPSecretKeyRing ring = key.getPGPSecretKeyRing();
-        for (OpenPGPKey.OpenPGPSecretKey k : key.getSecretKeys().values()) {
-            PGPSecretKey old = k.getPGPSecretKey();
-            if (old.isPrivateKeyEmpty()) continue;
-            PGPPrivateKey priv = Pgp.unlock(k, oldPass).getKeyPair().getPrivateKey();
-            PGPPublicKey pub = old.getPublicKey();
-            boolean primary = pub.isMasterKey();
-            PGPSecretKey fresh;
-            if (protect) {
-                PublicKeyPacket pp = pub.getPublicKeyPacket();
-                byte[] plain = ((BCPGObject) priv.getPrivateKeyDataPacket()).getEncoded();
-                PBESecretKeyEncryptor enc = new BcAEADSecretKeyEncryptorBuilder(AEADAlgorithmTags.OCB,
-                    SymmetricKeyAlgorithmTags.AES_256, S2K.Argon2Params.memoryConstrainedParameters())
-                    .build(newPass.clone(), pp);
-                byte[] locked = enc.encryptKeyData(plain, 0, plain.length);
-                java.util.Arrays.fill(plain, (byte) 0);
-                SecretKeyPacket sp = primary
-                    ? new SecretKeyPacket(pp, enc.getAlgorithm(), enc.getAeadAlgorithm(), SecretKeyPacket.USAGE_AEAD,
-                        enc.getS2K(), enc.getCipherIV(), locked)
-                    : new SecretSubkeyPacket(pp, enc.getAlgorithm(), enc.getAeadAlgorithm(),
-                        SecretKeyPacket.USAGE_AEAD, enc.getS2K(), enc.getCipherIV(), locked);
-                fresh = new PGPSecretKey(sp, pub);
-            } else {
-                fresh = new PGPSecretKey(priv, pub, null, primary, null);
-            }
-            ring = PGPSecretKeyRing.insertSecretKey(ring, fresh);
+    private interface Edit { void on(KeyEditor e) throws PGPException, IOException, HexadException; }
+
+    private KeyInfo edit(String fingerprint, char[] passphrase, String failure, Edit edit) throws HexadException {
+        KeyEditor e = new KeyEditor(secret(fingerprint), passphrase);
+        try {
+            edit.on(e);
+            return put(e.done());
+        } catch (PGPException | IOException | RuntimeException x) {
+            throw Pgp.wrap(failure, x);
         }
-        // Reading it back proves that what is about to be stored is well formed.
-        return new OpenPGPKey(new PGPSecretKeyRing(ring.getEncoded(), Pgp.IMPL.keyFingerPrintCalculator()), Pgp.IMPL);
     }
 
-    /** Sets or clears ({@code null}) the expiry date. Only v6 keys are supported. */
+    /** Only a valid or expired key can be given new names and parts. */
+    private void alive(String fingerprint) throws HexadException {
+        KeyInfo k = get(fingerprint);
+        if (k.status() != KeyInfo.Status.VALID && k.status() != KeyInfo.Status.EXPIRED) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT,
+                "This key is " + k.status().name().toLowerCase(Locale.ROOT) + ", so it can no longer be changed.");
+        }
+    }
+
+    /** Sets or clears ({@code null}) the expiry date. */
     public KeyInfo setExpiry(String fingerprint, char[] passphrase, Date expires) throws HexadException {
-        OpenPGPKey key = secret(fingerprint);
-        checkPassphrase(key, passphrase);
-        try {
-            return put(withExpiry(key, passphrase, expires));
-        } catch (PGPException | IOException e) {
-            throw Pgp.wrap("Could not change the expiry date", e);
-        }
-    }
-
-    private static OpenPGPKey withExpiry(OpenPGPKey key, char[] passphrase, Date expires)
-        throws PGPException, HexadException {
-        OpenPGPCertificate.OpenPGPPrimaryKey primary = key.getPrimaryKey();
-        if (primary.getVersion() != 6) {
-            throw new HexadException(HexadException.Kind.UNSUPPORTED, "The expiry date can only be changed on v6 keys.");
-        }
-        long seconds = expires == null ? 0
-            : (expires.getTime() - primary.getCreationTime().getTime()) / 1000;
-        if (expires != null && (seconds <= 0 || !expires.after(new Date()))) {
-            throw new HexadException(HexadException.Kind.INVALID_INPUT, "The expiry date must be in the future.");
-        }
-        if (seconds > 0xFFFFFFFFL) {
-            throw new HexadException(HexadException.Kind.INVALID_INPUT, "The expiry date is too far away.");
-        }
-        PGPSignature old = primary.getLatestDirectKeySelfSignature().getSignature();
-        // Signature times have one-second resolution; the replacement must sort after the original.
-        Date when = new Date(Math.max(System.currentTimeMillis(), old.getCreationTime().getTime() + 1000));
-        try {
-            // Until that moment passes, the replacement would be ignored as dated in the future.
-            for (long left; (left = when.getTime() - System.currentTimeMillis()) >= 0; ) Thread.sleep(left + 1);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new HexadException(HexadException.Kind.INVALID_INPUT, "Cancelled.");
-        }
-        return Pgp.API.editKey(key, clonePass(passphrase)).addDirectKeySignature(new SignatureParameters.Callback() {
-            @Override public SignatureParameters apply(SignatureParameters p) {
-                p.setSignatureCreationTime(when);
-                p.setHashedSubpacketsFunction(gen -> {
-                    PGPSignatureSubpacketGenerator g = gen;
-                    copyPreferences(old, g);
-                    g.removePacketsOfType(SignatureSubpacketTags.KEY_EXPIRE_TIME);
-                    if (seconds > 0) g.setKeyExpirationTime(true, seconds);
-                    return g;
-                });
-                return p;
-            }
-        }).done();
-    }
-
-    private static void copyPreferences(PGPSignature from, PGPSignatureSubpacketGenerator to) {
-        for (org.bouncycastle.bcpg.SignatureSubpacket s : from.getHashedSubPackets().toArray()) {
-            switch (s.getType()) {
-                case SignatureSubpacketTags.KEY_FLAGS:
-                case SignatureSubpacketTags.FEATURES:
-                case SignatureSubpacketTags.PREFERRED_SYM_ALGS:
-                case SignatureSubpacketTags.PREFERRED_HASH_ALGS:
-                case SignatureSubpacketTags.PREFERRED_COMP_ALGS:
-                case SignatureSubpacketTags.PREFERRED_AEAD_ALGORITHMS:
-                    to.removePacketsOfType(s.getType());
-                    to.addCustomSubpacket(s);
-                    break;
-                default:
-            }
-        }
+        return edit(fingerprint, passphrase, "Could not change the expiry date", e -> e.setExpiry(expires));
     }
 
     /** Permanently revokes a key you own. {@code compromised} makes all its past signatures untrusted too. */
     public KeyInfo revoke(String fingerprint, char[] passphrase, boolean compromised, String reason)
         throws HexadException {
-        OpenPGPKey key = secret(fingerprint);
-        checkPassphrase(key, passphrase);
-        byte code = compromised ? RevocationReasonTags.KEY_COMPROMISED : RevocationReasonTags.KEY_RETIRED;
+        return edit(fingerprint, passphrase, "Could not revoke the key", e -> e.add(e.revocation(code(compromised), reason)));
+    }
+
+    private static byte code(boolean compromised) {
+        return compromised ? RevocationReasonTags.KEY_COMPROMISED : RevocationReasonTags.KEY_RETIRED;
+    }
+
+    /**
+     * A statement that revokes the key when someone imports it, to be kept in a safe place for the day the key or its
+     * passphrase is lost. The key itself is not changed.
+     */
+    public String revocationCertificate(String fingerprint, char[] passphrase) throws HexadException {
+        KeyEditor e = new KeyEditor(secret(fingerprint), passphrase);
         try {
-            return put(Pgp.API.editKey(key, clonePass(passphrase)).revokeKey(new SignatureParameters.Callback() {
-                @Override public SignatureParameters apply(SignatureParameters p) {
-                    return p.setHashedSubpacketsFunction(g -> {
-                        g.setRevocationReason(true, code, reason == null ? "" : reason);
-                        return g;
-                    });
-                }
-            }).done());
-        } catch (PGPException | IOException e) {
-            throw Pgp.wrap("Could not revoke the key", e);
+            PGPSignature s = e.revocation(RevocationReasonTags.NO_REASON, "");
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            // RFC 9580, sections 10.1.2 and 10.1.4: the newer form also names the key.
+            if (e.primary().getVersion() == 6) bytes.write(e.primary().getPublicKeyPacket().getEncoded());
+            s.encode(bytes);
+            return Pgp.armor(bytes.toByteArray(), "Importing this revokes the key " + fpr(e.primary()).substring(0, 16)
+                + " for good").replace("PGP SIGNATURE", "PGP PUBLIC KEY BLOCK");
+        } catch (PGPException | IOException | RuntimeException x) {
+            throw Pgp.wrap("Could not create the revocation certificate", x);
         }
+    }
+
+    // ---- names, subkeys and certifications ---------------------------------------------------------------------
+
+    /** The stored form of a name that is shown as {@code shown}. */
+    private static String realName(PGPPublicKey p, String shown) throws HexadException {
+        for (byte[] id : SelfSigs.names(p)) {
+            String s = Pgp.utf8(id);
+            if (s != null && Pgp.displaySafe(s).equals(shown)) return s;
+        }
+        throw new HexadException(HexadException.Kind.INVALID_INPUT, "The key has no such name.");
+    }
+
+    /** Adds a name to your key. {@code main} makes it the one shown first; with an existing name, it only does that. */
+    public KeyInfo addName(String fingerprint, char[] passphrase, String name, boolean main) throws HexadException {
+        if (name == null || name.isBlank()) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "Enter a name or email address.");
+        }
+        alive(fingerprint);
+        if (!main && get(fingerprint).userIds().contains(name.trim())) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "The key already has that name.");
+        }
+        return edit(fingerprint, passphrase, "Could not add the name", e -> e.addName(name.trim(), main));
+    }
+
+    public KeyInfo revokeName(String fingerprint, char[] passphrase, String name) throws HexadException {
+        alive(fingerprint);
+        String real = realName(cert(fingerprint).getPrimaryKey().getPGPPublicKey(), name);
+        List<KeyStructure.Name> valid = new ArrayList<>(inspect(fingerprint).names());
+        valid.removeIf(n -> !n.status().equals("VALID"));
+        if (valid.stream().noneMatch(n -> n.text().equals(name))) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "That name is already revoked.");
+        }
+        if (valid.size() == 1) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "This is the only name of the key. Add another one first.");
+        }
+        return edit(fingerprint, passphrase, "Could not revoke the name", e -> e.revokeName(real));
+    }
+
+    /** Adds a subkey. {@code replaces} is the fingerprint of one that is retired in the same step, or null. */
+    public KeyInfo addSubkey(String fingerprint, char[] passphrase, PartType type, Date expires, String replaces)
+        throws HexadException {
+        alive(fingerprint);
+        return edit(fingerprint, passphrase, "Could not add the subkey", e -> {
+            e.addPart(type, new Date(System.currentTimeMillis() / 1000 * 1000), expires);
+            if (replaces != null) e.revokePart(replaces, RevocationReasonTags.KEY_SUPERSEDED, "");
+        });
+    }
+
+    public KeyInfo revokeSubkey(String fingerprint, char[] passphrase, String subkey, boolean compromised, String reason)
+        throws HexadException {
+        return edit(fingerprint, passphrase, "Could not revoke the subkey",
+            e -> e.revokePart(subkey, code(compromised), reason));
+    }
+
+    public KeyInfo setSubkeyExpiry(String fingerprint, char[] passphrase, String subkey, Date expires)
+        throws HexadException {
+        alive(fingerprint);
+        return edit(fingerprint, passphrase, "Could not change the expiry date", e -> e.setPartExpiry(subkey, expires));
+    }
+
+    /**
+     * States with your key {@code signer} that {@code name} (or, if null, every valid name) belongs to the key
+     * {@code target}. Unless {@code exportable}, the statement never leaves this device with the key.
+     */
+    public KeyInfo certify(String target, String name, String signer, char[] passphrase, boolean exportable)
+        throws HexadException {
+        return certify(target, name, signer, passphrase, exportable, false);
+    }
+
+    /** Takes back what {@link #certify} stated. */
+    public KeyInfo withdraw(String target, String signer, char[] passphrase) throws HexadException {
+        return certify(target, null, signer, passphrase, false, true);
+    }
+
+    private KeyInfo certify(String target, String name, String signer, char[] passphrase, boolean exportable,
+                            boolean withdraw) throws HexadException {
+        OpenPGPCertificate c = cert(target);
+        OpenPGPKey mine = secret(signer);
+        if (fpr(c).equals(fpr(mine))) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "A key cannot certify itself.");
+        }
+        KeyInfo by = info(mine);
+        KeyStructure s = inspect(target);
+        if (by.status() != KeyInfo.Status.VALID || !mine.getPrimaryKey().isCertificationKey()) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "Cannot certify with " + by.name() + ".");
+        }
+        if (!withdraw && s.status() != KeyInfo.Status.VALID) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "Only a valid key can be certified.");
+        }
+        KeyEditor e = new KeyEditor(mine, passphrase);
+        try {
+            PGPPublicKey p = c.getPrimaryKey().getPGPPublicKey();
+            boolean any = false;
+            for (KeyStructure.Name n : s.names()) {
+                java.util.Optional<KeyStructure.Certification> old = n.certifications().stream()
+                    .filter(x -> x.by().equals(by.fingerprint())).findFirst();
+                if (name != null && !name.equals(n.text()) || (withdraw ? old.isEmpty() : !n.status().equals("VALID"))) continue;
+                // Withdrawing has to reach whoever got the statement.
+                p = e.certify(p, realName(p, n.text()), withdraw ? old.get().exportable() : exportable, withdraw);
+                any = true;
+            }
+            if (!any) {
+                throw new HexadException(HexadException.Kind.INVALID_INPUT,
+                    withdraw ? "You have not certified that key with this one." : "The key has no such valid name.");
+            }
+            return put(withPublic(c, p));
+        } catch (PGPException | IOException | RuntimeException x) {
+            throw Pgp.wrap("Could not certify the key", x);
+        }
+    }
+
+    private static OpenPGPCertificate withPublic(OpenPGPCertificate c, PGPPublicKey k) {
+        if (c instanceof OpenPGPKey) {
+            return new OpenPGPKey(PGPSecretKeyRing.insertOrReplacePublicKey(((OpenPGPKey) c).getPGPSecretKeyRing(), k), Pgp.IMPL);
+        }
+        return new OpenPGPCertificate(PGPPublicKeyRing.insertPublicKey(c.getPGPPublicKeyRing(), k), Pgp.IMPL);
+    }
+
+    /** How a stored key is built and how messages to it would be encrypted. */
+    public synchronized KeyStructure inspect(String fingerprint) throws HexadException {
+        OpenPGPCertificate c = cert(fingerprint);
+        return KeyStructure.of(c, verified.contains(fpr(c)), keys.values());
+    }
+
+    /** The same for keys in a file, which are not added. */
+    public synchronized List<KeyStructure> inspect(InputStream in) throws HexadException {
+        List<KeyStructure> out = new ArrayList<>();
+        for (OpenPGPCertificate c : parse(in, new ArrayList<>())) out.add(KeyStructure.of(c, verified.contains(fpr(c)), keys.values()));
+        if (out.isEmpty()) throw new HexadException(HexadException.Kind.INVALID_INPUT, "No OpenPGP key was found in that data.");
+        return out;
     }
 
     // ---- helpers -------------------------------------------------------------------------------------------
@@ -479,7 +591,7 @@ public final class Keyring {
 
     private synchronized KeyInfo put(OpenPGPCertificate c) throws IOException {
         String f = fpr(c);
-        writeAtomically(dir.resolve(f + ".pgp"), c.getEncoded());
+        writeAtomically(dir.resolve(f + ".pgp"), Pgp.bytes(c));
         keys.put(f, c);
         return info(c);
     }

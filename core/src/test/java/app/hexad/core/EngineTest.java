@@ -52,7 +52,7 @@ class EngineTest {
     @ParameterizedTest @EnumSource(KeyProfile.class)
     void roundTripEveryKeyType(KeyProfile p) throws Exception {
         KeyInfo alice = a.generate(p, "Alice <alice@example.org>", PASS, null);
-        assertEquals(6, alice.version());
+        assertEquals(p.version, alice.version());
         assertNull(alice.expires(), "no expiry was asked for");
         assertEquals(p.postQuantum, alice.postQuantum());
         assertTrue(alice.passphraseProtected() && alice.canEncrypt() && alice.canSign() && alice.verified());
@@ -65,7 +65,7 @@ class EngineTest {
             assertEquals(plain + 16, secretPacket(k).getSecretKeyData().length);
         }
         b.importKeys(in(a.exportPublic(alice.fingerprint())));
-        assertEquals(p.postQuantum, eb.assess(List.of(alice.fingerprint()), false).postQuantum());
+        assertEquals(p.encryption.postQuantum, eb.assess(List.of(alice.fingerprint()), false).postQuantum());
 
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         byte[] m = enc(ea, "Grüße\n", List.of(alice.fingerprint()), null, alice.fingerprint());
@@ -74,8 +74,9 @@ class EngineTest {
         assertTrue(mi.needsKeyPassphrase());
         DecryptResult d = ea.decrypt(in(m), o, PASS, null);
         assertEquals("Grüße\n", o.toString(StandardCharsets.UTF_8));
-        assertEquals(p.postQuantum, d.postQuantumEncryption());
-        assertEquals("AES-256 with AEAD (SEIPD v2)", d.cipher());
+        assertEquals(p.encryption.postQuantum, d.postQuantumEncryption());
+        assertEquals(p == KeyProfile.V4 ? "AES-256 (SEIPD v1)" : "AES-256 with AEAD (SEIPD v2)", d.cipher());
+        assertEquals(List.of(), d.warnings());
         assertEquals(SignatureResult.Status.VALID_VERIFIED, d.signatures().get(0).status());
 
         byte[] sig = ea.signDetached(in("file"), alice.fingerprint(), PASS, false);

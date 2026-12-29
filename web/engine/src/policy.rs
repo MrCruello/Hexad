@@ -61,6 +61,11 @@ fn can_encrypt_algorithm(a: Pk) -> bool {
     is_pq_kem(a) || matches!(a, Pk::RSA | Pk::RSAEncrypt | Pk::ECDH | Pk::X25519 | Pk::X448)
 }
 
+/// Whether the algorithm is one for encryption at all, however outdated.
+pub fn could_encrypt(a: Pk) -> bool {
+    can_encrypt_algorithm(a) || matches!(a, Pk::ElgamalEncrypt | Pk::Elgamal)
+}
+
 fn can_sign_algorithm(a: Pk) -> bool {
     is_pq_sig(a) || matches!(a, Pk::RSA | Pk::RSASign | Pk::ECDSA | Pk::EdDSALegacy | Pk::Ed25519 | Pk::Ed448)
 }
@@ -120,7 +125,7 @@ fn has_unknown_critical(sig: &Signature) -> bool {
 }
 
 /// Creation time from the *hashed* area only; the unhashed area is not protected by the signature.
-fn created(sig: &Signature) -> Option<u64> {
+pub fn created(sig: &Signature) -> Option<u64> {
     sig.config()?.hashed_subpackets().find_map(|s| match &s.data {
         SubpacketData::SignatureCreationTime(t) => Some(secs(*t)),
         _ => None,
@@ -138,38 +143,44 @@ fn key_lifetime(sig: &Signature) -> u64 {
     })
 }
 
-fn sig_lifetime(sig: &Signature) -> u64 {
+pub fn sig_lifetime(sig: &Signature) -> u64 {
     hashed_u32(sig, |d| match d {
         SubpacketData::SignatureExpirationTime(t) => t.as_secs().map(u64::from),
         _ => None,
     })
 }
 
-/// Time, expiry, version and hash rules for a self-signature as seen at `at`. The caller checks the mathematics.
-fn self_sig_applies(sig: &Signature, key: &impl KeyDetails, at: u64) -> bool {
+/// Version, hash and other rules for a signature that `by` made on a key. The caller checks the mathematics.
+pub fn acceptable(sig: &Signature, by: &impl KeyDetails) -> bool {
     let (Some(made), Some(hash)) = (created(sig), sig.hash_alg()) else { return false };
-    let life = sig_lifetime(sig);
-    let v6 = key.version() == KeyVersion::V6;
-    made <= at
-        && made >= secs(key.created_at())
-        && (life == 0 || made + life > at)
-        && v6 == (sig.version() == SignatureVersion::V6)
+    let v6 = by.version() == KeyVersion::V6;
+    v6 == (sig.version() == SignatureVersion::V6)
         && (modern_hash(hash) || (!v6 && hash == HashAlgorithm::Sha1 && made < SHA1_CUTOFF))
         && !has_unknown_critical(sig)
+}
+
+/// The same with its dates, for a self-signature about `key` as seen at `at`.
+fn self_sig_applies(sig: &Signature, key: &impl KeyDetails, at: u64) -> bool {
+    let (Some(made), life) = (created(sig), sig_lifetime(sig)) else { return false };
+    made <= at && made >= secs(key.created_at()) && (life == 0 || made + life > at) && acceptable(sig, key)
 }
 
 fn latest<'a>(sigs: impl Iterator<Item = &'a Signature>) -> Option<&'a Signature> {
     sigs.max_by_key(|s| created(s))
 }
 
+pub fn direct_sig(k: &SignedPublicKey, at: u64) -> Option<&Signature> {
+    let p = &k.primary_key;
+    latest(k.details.direct_signatures.iter().filter(|s| {
+        s.typ() == Some(SignatureType::Key) && self_sig_applies(s, p, at) && s.verify_key(p).is_ok()
+    }))
+}
+
 /// The self-signature that carries expiry, flags and preferences for the primary key at `at`.
 /// For v6 this must be a direct-key signature; without one the key is unusable (RFC 9580, section 5.2.3.10).
 pub fn primary_self_sig(k: &SignedPublicKey, at: u64) -> Option<&Signature> {
-    let p = &k.primary_key;
-    let direct = latest(k.details.direct_signatures.iter().filter(|s| {
-        s.typ() == Some(SignatureType::Key) && self_sig_applies(s, p, at) && s.verify_key(p).is_ok()
-    }));
-    if p.version() == KeyVersion::V6 {
+    let direct = direct_sig(k, at);
+    if k.primary_key.version() == KeyVersion::V6 {
         return direct;
     }
     let uid = latest(k.details.users.iter().filter_map(|u| user_id_sig(k, u, at)));
@@ -179,18 +190,29 @@ pub fn primary_self_sig(k: &SignedPublicKey, at: u64) -> Option<&Signature> {
     }
 }
 
+/// The newest confirmation of a name by the key itself, even if the name was revoked later.
+pub fn name_sig<'a>(k: &SignedPublicKey, u: &'a pgp::types::SignedUser, at: u64) -> Option<&'a Signature> {
+    let p = &k.primary_key;
+    latest(u.signatures.iter().filter(|s| {
+        s.typ() != Some(SignatureType::CertRevocation)
+            && self_sig_applies(s, p, at)
+            && s.verify_certification(p, Tag::UserId, &u.id).is_ok()
+    }))
+}
+
+pub fn name_revoked(k: &SignedPublicKey, u: &pgp::types::SignedUser, confirmed: &Signature, at: u64) -> bool {
+    let p = &k.primary_key;
+    u.signatures.iter().any(|s| {
+        s.typ() == Some(SignatureType::CertRevocation)
+            && created(s) >= created(confirmed)
+            && self_sig_applies(s, p, at)
+            && s.verify_certification(p, Tag::UserId, &u.id).is_ok()
+    })
+}
+
 /// The newest valid binding of a user ID, unless that user ID was revoked afterwards.
 pub fn user_id_sig<'a>(k: &SignedPublicKey, u: &'a pgp::types::SignedUser, at: u64) -> Option<&'a Signature> {
-    let p = &k.primary_key;
-    let ok = |s: &&Signature| self_sig_applies(s, p, at) && s.verify_certification(p, Tag::UserId, &u.id).is_ok();
-    let cert = latest(u.signatures.iter().filter(|s| s.typ() != Some(SignatureType::CertRevocation)).filter(ok))?;
-    let revoked = u
-        .signatures
-        .iter()
-        .filter(|s| s.typ() == Some(SignatureType::CertRevocation))
-        .filter(ok)
-        .any(|r| created(r) >= created(cert));
-    (!revoked).then_some(cert)
+    name_sig(k, u, at).filter(|s| !name_revoked(k, u, s, at))
 }
 
 /// "Hard" means the key may be in someone else's hands, so nothing it ever signed can be trusted.
@@ -236,11 +258,20 @@ pub fn primary_expiry(k: &SignedPublicKey) -> Option<u64> {
     (life > 0).then(|| secs(k.primary_key.created_at()) + life)
 }
 
-fn subkey_binding<'a>(k: &SignedPublicKey, sub: &'a SignedPublicSubKey, at: u64) -> Option<&'a Signature> {
+/// The newest binding of a subkey. One that allows signing only counts if the subkey itself has signed the primary key
+/// ("back-signature"). Without that an attacker could attach your subkey to their certificate and claim your signatures
+/// as theirs.
+pub fn subkey_binding<'a>(k: &SignedPublicKey, sub: &'a SignedPublicSubKey, at: u64) -> Option<&'a Signature> {
+    let consent = |s: &Signature| {
+        s.embedded_signature().is_some_and(|e| {
+            acceptable(e, &sub.key) && e.verify_primary_key_binding(&sub.key, &k.primary_key).is_ok()
+        })
+    };
     latest(sub.signatures.iter().filter(|s| {
         s.typ() == Some(SignatureType::SubkeyBinding)
             && self_sig_applies(s, &sub.key, at)
             && s.verify_subkey_binding(&k.primary_key, &sub.key).is_ok()
+            && (!s.key_flags().sign() || consent(s))
     }))
 }
 
@@ -274,17 +305,8 @@ pub fn subkey_can_encrypt(k: &SignedPublicKey, sub: &SignedPublicSubKey, at: u64
     })
 }
 
-/// A signing subkey must itself have signed the primary key ("back-signature"). Without that check an attacker
-/// could attach your subkey to their certificate and claim your signatures as theirs.
 pub fn subkey_can_sign(k: &SignedPublicKey, sub: &SignedPublicSubKey, at: u64) -> bool {
-    subkey_usable(k, sub, at).is_some_and(|b| {
-        can_sign_algorithm(sub.key.algorithm())
-            && b.key_flags().sign()
-            && b.embedded_signature().is_some_and(|e| {
-                e.hash_alg().is_some_and(|h| modern_hash(h) || (h == HashAlgorithm::Sha1 && created(e) < Some(SHA1_CUTOFF)))
-                    && e.verify_primary_key_binding(&sub.key, &k.primary_key).is_ok()
-            })
-    })
+    subkey_usable(k, sub, at).is_some_and(|b| can_sign_algorithm(sub.key.algorithm()) && b.key_flags().sign())
 }
 
 pub fn primary_can_sign(k: &SignedPublicKey, at: u64) -> bool {

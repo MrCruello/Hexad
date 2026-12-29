@@ -11,8 +11,12 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 
 import app.hexad.core.DecryptResult;
@@ -20,8 +24,10 @@ import app.hexad.core.Engine;
 import app.hexad.core.HexadException;
 import app.hexad.core.KeyInfo;
 import app.hexad.core.KeyProfile;
+import app.hexad.core.KeyStructure;
 import app.hexad.core.Keyring;
 import app.hexad.core.MessageInfo;
+import app.hexad.core.PartType;
 import app.hexad.core.SignatureResult;
 
 /** The command line. Exit codes: 0 done, 1 a signature is not valid, 2 the command failed. */
@@ -29,12 +35,16 @@ final class Cli {
     static final String HELP = """
         Hexad: OpenPGP v6 with post-quantum keys. Start it without arguments for the window.
 
-          generate PROFILE "NAME <EMAIL>"    PROFILE: mldsa65, mldsa87, slhdsa128s, slhdsa128f, slhdsa256s, curve25519
+          generate TYPE "NAME <EMAIL>"       create a key; --expires DATE. TYPE, strongest first:
+                                             max, mldsa87 (recommended), slhdsa256s, mldsa65, slhdsa128s, slhdsa128f;
+                                             not safe against quantum computers: curve448, curve25519;
+                                             for old programs: v4-mlkem768, v4
           import FILE                        add keys
           list                               show the keyring
           export KEY                         write the public key
           export-secret KEY                  write the secret key (still protected by its passphrase)
           passphrase KEY                     change the passphrase of a secret key
+          inspect-key KEY|FILE               show how a key is built and what messages to it would use
           encrypt FILE --to KEY ...          encrypt; --sign KEY also signs; --password also allows a password
           decrypt FILE                       decrypt and check signatures
           sign FILE --sign KEY               write a separate signature
@@ -42,7 +52,21 @@ final class Cli {
           verify SIGNATURE FILE              check a separate signature
           verify FILE                        check a readable signed text
 
-        KEY is a fingerprint or part of a name, as long as it fits only one key.
+        Changing keys:
+          add-name KEY NAME                  add a name; --main shows it first
+          revoke-name KEY NAME               withdraw a name
+          add-subkey KEY PART                add a subkey; --expires DATE, --replaces SUBKEY. PART:
+                                             mlkem1024, mlkem768, x448, x25519 for encryption;
+                                             mldsa87, mldsa65, slhdsa256s, slhdsa128s, slhdsa128f, ed448, ed25519
+          revoke-subkey KEY SUBKEY           withdraw a subkey; --compromised, --reason TEXT
+          expiry KEY DATE|never              set when the key expires; --subkey SUBKEY for one part only
+          revocation-certificate KEY         write a file that revokes the key when it is imported
+          revoke KEY                         revoke the key for good; --compromised, --reason TEXT
+          certify KEY --sign OWNKEY          state that the names belong to the key; --name NAME for one of them,
+                                             --public to share it, --withdraw to take it back
+
+        KEY is a fingerprint or part of a name, as long as it fits only one key. SUBKEY is its full fingerprint,
+        as shown by inspect-key. DATE is YYYY-MM-DD.
 
           --out FILE               write here instead of to the screen
           --binary                 no text armor
@@ -63,6 +87,15 @@ final class Cli {
     private String signer;
     private File out;
     private boolean binary;
+    private Date expires;
+    private String reason = "";
+    private String replaces;
+    private String subkey;
+    private String name;
+    private boolean compromised;
+    private boolean main;
+    private boolean shared;
+    private boolean withdraw;
 
     static File defaultHome() {
         String appData = System.getenv("APPDATA");
@@ -101,6 +134,15 @@ final class Cli {
                 case "--password-file" -> password = secretFile(value(a, ++i));
                 case "--password" -> askPassword = true;
                 case "--binary" -> binary = true;
+                case "--expires" -> expires = date(value(a, ++i));
+                case "--reason" -> reason = value(a, ++i);
+                case "--replaces" -> replaces = value(a, ++i);
+                case "--subkey" -> subkey = value(a, ++i);
+                case "--name" -> name = value(a, ++i);
+                case "--compromised" -> compromised = true;
+                case "--main" -> main = true;
+                case "--public" -> shared = true;
+                case "--withdraw" -> withdraw = true;
                 default -> {
                     if (a[i].startsWith("--")) throw new IllegalArgumentException("Unknown option: " + a[i]);
                     pos.add(a[i]);
@@ -112,6 +154,16 @@ final class Cli {
     private static String value(String[] a, int i) {
         if (i >= a.length) throw new IllegalArgumentException("Missing value after " + a[i - 1]);
         return a[i];
+    }
+
+    /** The start of that day, in UTC so that it means the same everywhere; null for never. */
+    private static Date date(String s) {
+        if (s.equals("never")) return null;
+        try {
+            return Date.from(LocalDate.parse(s).atStartOfDay(ZoneOffset.UTC).toInstant());
+        } catch (DateTimeParseException e) {
+            throw new IllegalArgumentException("Write the date as YYYY-MM-DD, or never.");
+        }
     }
 
     private static char[] secretFile(String f) throws IOException {
@@ -146,6 +198,13 @@ final class Cli {
         return signer != null && ring.get(signer).passphraseProtected() ? keyPass() : keyPass;
     }
 
+    /** The key named by the first argument. */
+    private String key(Keyring ring) throws HexadException { return ring.find(arg(1, "key")).fingerprint(); }
+
+    private char[] pass(Keyring ring, String key) throws HexadException {
+        return ring.get(key).passphraseProtected() ? keyPass() : keyPass;
+    }
+
     private String signer() {
         if (signer == null) throw new IllegalArgumentException("Say who signs with --sign KEY.");
         return signer;
@@ -175,12 +234,62 @@ final class Cli {
                 if (keyPass == null || keyPass.length == 0) {
                     err.println("Warning: this secret key has no passphrase. Anyone who gets the file can use it.");
                 }
-                System.out.println(ring.generate(p, uid, keyPass, null).fingerprint());
+                System.out.println(ring.generate(p, uid, keyPass, expires).fingerprint());
             }
             case "passphrase" -> {
                 String f = ring.find(arg(1, "key")).fingerprint();
                 char[] old = ring.get(f).passphraseProtected() ? keyPass() : null;
                 ring.changePassphrase(f, old, newPass == null ? askNew() : newPass);
+            }
+            case "inspect-key" -> {
+                File f = new File(arg(1, "key or file"));
+                List<KeyStructure> found;
+                if (f.isFile()) {
+                    try (InputStream in = new FileInputStream(f)) { found = ring.inspect(in); }
+                } else {
+                    found = List.of(ring.inspect(key(ring)));
+                }
+                StringBuilder b = new StringBuilder();
+                for (KeyStructure k : found) b.append(b.length() == 0 ? "" : "\n").append(k.describe());
+                write(b.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            case "add-name" -> {
+                String k = key(ring), n = arg(2, "name");
+                ring.addName(k, pass(ring, k), n, main);
+            }
+            case "revoke-name" -> {
+                String k = key(ring), n = arg(2, "name");
+                ring.revokeName(k, pass(ring, k), n);
+            }
+            case "add-subkey" -> {
+                PartType t = PartType.fromId(arg(2, "subkey type"));
+                String k = key(ring);
+                ring.addSubkey(k, pass(ring, k), t, expires, replaces);
+                List<KeyStructure.Part> parts = ring.inspect(k).parts();
+                System.out.println(parts.get(parts.size() - 1).fingerprint());
+            }
+            case "revoke-subkey" -> {
+                String k = key(ring), s = arg(2, "subkey");
+                ring.revokeSubkey(k, pass(ring, k), s, compromised, reason);
+            }
+            case "expiry" -> {
+                Date d = date(arg(2, "date"));
+                String k = key(ring);
+                if (subkey == null) ring.setExpiry(k, pass(ring, k), d);
+                else ring.setSubkeyExpiry(k, pass(ring, k), subkey, d);
+            }
+            case "revocation-certificate" -> {
+                String k = key(ring);
+                write(ring.revocationCertificate(k, pass(ring, k)).getBytes(StandardCharsets.UTF_8));
+            }
+            case "revoke" -> {
+                String k = key(ring);
+                ring.revoke(k, pass(ring, k), compromised, reason);
+            }
+            case "certify" -> {
+                String k = key(ring), s = signer();
+                if (withdraw) ring.withdraw(k, s, signerPass(ring));
+                else ring.certify(k, name, s, signerPass(ring), shared);
             }
             case "import" -> {
                 try (InputStream in = new FileInputStream(arg(1, "file"))) {

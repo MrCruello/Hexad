@@ -47,10 +47,7 @@ impl Keyring {
 
     /// Restores one stored key.
     pub fn load(&mut self, data: &[u8], verified: bool) -> Out<()> {
-        for k in self.0.import(data).map_err(err)? {
-            self.0.set_verified(&k.fingerprint, verified).map_err(err)?;
-        }
-        Ok(())
+        self.0.restore(data, verified).map_err(err)
     }
 
     /// The stored form of one key: binary, with secret parts still locked by the passphrase.
@@ -105,6 +102,70 @@ impl Keyring {
 
     pub fn revoke(&mut self, fpr: &str, pass: &str, compromised: bool, reason: &str) -> Out<String> {
         self.0.revoke(fpr, pass, compromised, reason).map(|k| json(&k)).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = revocationCertificate)]
+    pub fn revocation_certificate(&self, fpr: &str, pass: &str) -> Out<String> {
+        self.0.revocation_certificate(fpr, pass).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = addName)]
+    pub fn add_name(&mut self, fpr: &str, pass: &str, name: &str, main: bool) -> Out<String> {
+        self.0.add_name(fpr, pass, name, main).map(|k| json(&k)).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = revokeName)]
+    pub fn revoke_name(&mut self, fpr: &str, pass: &str, name: &str) -> Out<String> {
+        self.0.revoke_name(fpr, pass, name).map(|k| json(&k)).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = addSubkey)]
+    pub fn add_subkey(
+        &mut self,
+        fpr: &str,
+        pass: &str,
+        kind: &str,
+        expires: Option<f64>,
+        replaces: Option<String>,
+    ) -> Out<String> {
+        let e = expires.map(|e| e as u64);
+        self.0.add_subkey(fpr, pass, kind, e, replaces.as_deref()).map(|k| json(&k)).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = revokeSubkey)]
+    pub fn revoke_subkey(&mut self, fpr: &str, pass: &str, sub: &str, compromised: bool, reason: &str) -> Out<String> {
+        self.0.revoke_subkey(fpr, pass, sub, compromised, reason).map(|k| json(&k)).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = setSubkeyExpiry)]
+    pub fn set_subkey_expiry(&mut self, fpr: &str, pass: &str, sub: &str, expires: Option<f64>) -> Out<String> {
+        self.0.set_subkey_expiry(fpr, pass, sub, expires.map(|e| e as u64)).map(|k| json(&k)).map_err(err)
+    }
+
+    pub fn certify(
+        &mut self,
+        target: &str,
+        name: Option<String>,
+        signer: &str,
+        pass: &str,
+        exportable: bool,
+    ) -> Out<String> {
+        self.0.certify(target, name.as_deref(), signer, pass, exportable).map(|k| json(&k)).map_err(err)
+    }
+
+    pub fn withdraw(&mut self, target: &str, signer: &str, pass: &str) -> Out<String> {
+        self.0.withdraw(target, signer, pass).map(|k| json(&k)).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = inspectKey)]
+    pub fn inspect_key(&self, fpr: &str) -> Out<String> {
+        self.0.inspect_key(fpr).map(|s| json(&s)).map_err(err)
+    }
+
+    /// Describes the keys in a file without adding them.
+    #[wasm_bindgen(js_name = inspectKeys)]
+    pub fn inspect_keys(&self, data: &[u8]) -> Out<String> {
+        self.0.inspect_data(data).map(|s| json(&s)).map_err(err)
     }
 
     pub fn assess(&self, recipients: Vec<String>, password: bool) -> Out<String> {

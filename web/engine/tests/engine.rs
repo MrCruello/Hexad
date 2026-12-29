@@ -16,11 +16,12 @@ fn enc(r: &Keyring, text: &str, to: &[&KeyInfo], pw: &str, signer: Option<&KeyIn
 }
 
 fn round_trip(profile: &str) {
-    let pq = profile != "curve25519";
+    let v4 = profile.starts_with("v4");
+    let pq = !matches!(profile, "curve25519" | "curve448" | "v4");
     let (mut a, mut b) = (Keyring::default(), Keyring::default());
     let alice = a.generate(profile, "Alice <alice@example.org>", PASS, None).unwrap();
-    assert_eq!((alice.version, alice.status), (6, "VALID"));
-    assert_eq!((alice.post_quantum_encryption, alice.post_quantum_signing), (pq, pq));
+    assert_eq!((alice.version, alice.status), (if v4 { 4 } else { 6 }, "VALID"));
+    assert_eq!((alice.post_quantum_encryption, alice.post_quantum_signing), (pq, pq && !v4));
     assert!(alice.passphrase_protected && alice.can_encrypt && alice.can_sign && alice.verified);
     let s = a.get(&alice.fingerprint).unwrap().secret.clone().unwrap();
     for p in std::iter::once(s.primary_key.secret_params()).chain(s.secret_subkeys.iter().map(|k| k.key.secret_params())) {
@@ -36,7 +37,8 @@ fn round_trip(profile: &str) {
     let (out, d) = a.decrypt(&m, PASS, "").unwrap();
     assert_eq!(out, "Grüße\n".as_bytes());
     assert_eq!(d.post_quantum_encryption, pq);
-    assert_eq!(d.cipher.as_deref(), Some("AES-256 with AEAD (SEIPD v2)"));
+    assert_eq!(d.cipher.as_deref(), Some(if profile == "v4" { "AES-256 (SEIPD v1)" } else { "AES-256 with AEAD (SEIPD v2)" }));
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
     assert_eq!(d.signatures[0].status, ValidVerified, "{d:?}");
 
     let sig = a.sign_detached(b"file", &alice.fingerprint, PASS, false).unwrap();
@@ -59,6 +61,10 @@ fn round_trip(profile: &str) {
 #[test] fn round_trip_slhdsa128f() { round_trip("slhdsa128f") }
 #[test] fn round_trip_slhdsa256s() { round_trip("slhdsa256s") }
 #[test] fn round_trip_curve25519() { round_trip("curve25519") }
+#[test] fn round_trip_max() { round_trip("max") }
+#[test] fn round_trip_curve448() { round_trip("curve448") }
+#[test] fn round_trip_v4() { round_trip("v4") }
+#[test] fn round_trip_v4_mlkem768() { round_trip("v4-mlkem768") }
 
 #[test]
 fn password_and_mixed_recipients() {
@@ -303,4 +309,137 @@ fn deceptive_names_are_made_visible() {
     let mut a = Keyring::default();
     let k = a.generate("curve25519", "Alice\u{202e}gro.elpmaxe\n\u{200b}", "", None).unwrap();
     assert_eq!(k.name(), "Alice\u{fffd}gro.elpmaxe\u{fffd}\u{fffd}");
+}
+
+fn last(r: &Keyring, fpr: &str) -> String {
+    r.inspect_key(fpr).unwrap().parts.last().unwrap().fingerprint.clone()
+}
+
+/// The view must name exactly the parts a message really goes to.
+fn used_matches_reality(r: &Keyring, fpr: &str) {
+    use pgp::{packet::{Packet, PacketParser}, types::{Fingerprint, KeyId}};
+    let parts = r.inspect_key(fpr).unwrap().parts;
+    let shown: Vec<_> = parts.iter().filter(|p| p.used).map(|p| p.fingerprint.clone()).collect();
+    assert!(parts.iter().all(|p| p.used == p.reason.starts_with("Messages") && p.reason != "Not used."), "{parts:?}");
+    let m = r.encrypt(b"hi".to_vec(), &[fpr.to_string()], "", None, "", false);
+    if shown.is_empty() {
+        assert!(m.is_err());
+        return;
+    }
+    let mut real = Vec::new();
+    for p in PacketParser::new(m.unwrap().as_slice()) {
+        let Ok(Packet::PublicKeyEncryptedSessionKey(k)) = p else { continue };
+        let f: Option<&Fingerprint> = k.fingerprint().ok().flatten();
+        let i: Option<&KeyId> = k.id().ok();
+        let name = f.map(|f| f.to_string()).or(i.map(|i| i.to_string())).unwrap().to_uppercase();
+        real.push(parts.iter().find(|p| p.fingerprint == name || p.version == 4 && p.fingerprint.ends_with(&name)).unwrap().fingerprint.clone());
+    }
+    assert_eq!(real, shown);
+}
+
+#[test]
+fn names_and_expiry() {
+    for profile in ["mldsa65", "v4"] {
+        let mut a = Keyring::default();
+        let f = a.generate(profile, "One", PASS, Some(now() + 30 * DAY)).unwrap().fingerprint;
+        assert_eq!(a.add_name(&f, PASS, "Two", false).unwrap().user_ids, ["One", "Two"]);
+        assert_eq!(a.add_name(&f, PASS, "Two", true).unwrap().user_ids, ["Two", "One"]);
+        assert_eq!(a.add_name(&f, PASS, "One", true).unwrap().user_ids, ["One", "Two"]);
+        assert!(a.info(&f).unwrap().expires.is_some(), "a new name must not lose the expiry date");
+        assert_eq!(a.inspect_key(&f).unwrap().ciphers[0], "AES-256", "nor the preferences");
+        assert!(a.add_name(&f, PASS, "Two", false).is_err());
+        assert!(a.add_name(&f, "no", "Three", false).is_err());
+        let later = now() + 90 * DAY;
+        assert_eq!(a.set_expiry(&f, PASS, Some(later)).unwrap().expires, Some(later));
+        assert_eq!(a.revoke_name(&f, PASS, "One").unwrap().user_ids, ["Two"]);
+        assert_eq!(a.info(&f).unwrap().expires, Some(later));
+        assert!(a.revoke_name(&f, PASS, "Two").is_err() && a.revoke_name(&f, PASS, "One").is_err());
+        assert_eq!(a.set_expiry(&f, PASS, None).unwrap().expires, None);
+        used_matches_reality(&a, &f);
+    }
+}
+
+#[test]
+fn subkeys_can_be_added_replaced_and_revoked() {
+    let (mut a, mut b) = (Keyring::default(), Keyring::default());
+    let f = a.generate("v4", "Old", PASS, None).unwrap().fingerprint;
+    b.import(a.export_secret(&f).unwrap().as_bytes()).unwrap();
+    let old = last(&a, &f);
+    let before = a.encrypt(b"hi".to_vec(), &[f.clone()], "", None, "", true).unwrap();
+    for t in ["mldsa65", "mlkem1024", "x448"] {
+        assert!(a.add_subkey(&f, PASS, t, None, None).unwrap_err().message.contains("does not allow"));
+    }
+    assert!(a.add_subkey(&f, PASS, "mlkem768", None, None).unwrap().post_quantum_encryption);
+    let s = a.inspect_key(&f).unwrap();
+    assert_eq!(s.parts[2].reason, "Not used: a post-quantum part of this key is used instead.");
+    assert_eq!(s.encryption.as_deref(), Some("AES-256 with a tamper check (SEIPD v1)"));
+    used_matches_reality(&a, &f);
+    // Another device that already has the key learns the new secret part too.
+    b.import(a.export_secret(&f).unwrap().as_bytes()).unwrap();
+    let m = a.encrypt(b"hi".to_vec(), &[f.clone()], "", None, "", true).unwrap();
+    assert_eq!(b.decrypt(&m, PASS, "").unwrap().0, b"hi");
+    a.revoke_subkey(&f, PASS, &old, true, "lost").unwrap();
+    assert_eq!(a.inspect_key(&f).unwrap().parts[2].reason, "Not used: it was revoked (compromised: lost).");
+    assert_eq!(a.decrypt(&before, PASS, "").unwrap().0, b"hi");
+    let new = last(&a, &f);
+    a.set_subkey_expiry(&f, PASS, &new, Some(now() + DAY)).unwrap();
+    used_matches_reality(&a, &f);
+    a.revoke_subkey(&f, PASS, &new, false, "").unwrap();
+    used_matches_reality(&a, &f);
+    // A signing part keeps its own consent when its date changes.
+    let sign = a.inspect_key(&f).unwrap().parts[1].fingerprint.clone();
+    a.set_subkey_expiry(&f, PASS, &sign, Some(now() + DAY)).unwrap();
+    assert!(a.info(&f).unwrap().can_sign);
+}
+
+#[test]
+fn revocation_certificate() {
+    for profile in ["mldsa87", "v4"] {
+        let (mut a, mut b) = (Keyring::default(), Keyring::default());
+        let f = a.generate(profile, "A", PASS, None).unwrap().fingerprint;
+        let cert = a.revocation_certificate(&f, PASS).unwrap();
+        assert_eq!(a.info(&f).unwrap().status, "VALID", "saving it changes nothing");
+        assert_eq!(b.import(cert.as_bytes()).unwrap_err().kind, Kind::NoKey);
+        b.import(a.export_public(&f).unwrap().as_bytes()).unwrap();
+        assert_eq!(b.import(cert.as_bytes()).unwrap()[0].status, "REVOKED");
+        assert_eq!(a.import(cert.as_bytes()).unwrap()[0].status, "REVOKED");
+        used_matches_reality(&b, &f);
+        assert!(a.add_name(&f, PASS, "B", false).is_err());
+    }
+}
+
+#[test]
+fn certifications() {
+    for profile in ["mldsa65", "v4"] {
+        let (mut a, mut b) = (Keyring::default(), Keyring::default());
+        let me = a.generate(profile, "Me", PASS, None).unwrap().fingerprint;
+        let friend = b.generate("curve25519", "Friend", PASS, None).unwrap().fingerprint;
+        a.import(b.export_public(&friend).unwrap().as_bytes()).unwrap();
+        b.import(a.export_public(&me).unwrap().as_bytes()).unwrap();
+        let count = |r: &Keyring| r.inspect_key(&friend).unwrap().names[0].certifications.len();
+        a.certify(&friend, None, &me, PASS, false).unwrap();
+        let c = a.inspect_key(&friend).unwrap().names[0].certifications[0].clone();
+        assert_eq!((c.by.as_str(), c.name.as_str(), c.exportable), (me.as_str(), "Me", false));
+        assert!(!a.info(&friend).unwrap().verified, "that stays the person's own decision");
+        // It survives storage in any order, but is never handed out, and private ones by others are refused.
+        for order in [[&me, &friend], [&friend, &me]] {
+            let mut again = Keyring::default();
+            for f in order {
+                again.restore(&a.get(f).unwrap().to_bytes().unwrap(), false).unwrap();
+            }
+            assert_eq!(count(&again), 1);
+        }
+        b.import(a.export_public(&friend).unwrap().as_bytes()).unwrap();
+        assert_eq!(count(&b), 0);
+        let private = a.get(&friend).unwrap().to_bytes().unwrap();
+        b.import(&private).unwrap();
+        assert_eq!(count(&b), 0);
+        a.certify(&friend, Some("Friend"), &me, PASS, true).unwrap();
+        b.import(a.export_public(&friend).unwrap().as_bytes()).unwrap();
+        assert_eq!(count(&b), 1);
+        a.withdraw(&friend, &me, PASS).unwrap();
+        b.import(a.export_public(&friend).unwrap().as_bytes()).unwrap();
+        assert_eq!((count(&a), count(&b)), (0, 0));
+        assert!(a.withdraw(&friend, &me, PASS).is_err() && a.certify(&me, None, &me, PASS, true).is_err());
+    }
 }

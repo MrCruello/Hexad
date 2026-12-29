@@ -47,4 +47,36 @@ final class Algorithms implements PublicKeyAlgorithmTags {
             default: return "cipher " + a;
         }
     }
+
+    static String mode(int a) { return a == 1 ? "EAX" : a == 2 ? "OCB" : a == 3 ? "GCM" : "mode " + a; }
+
+    static String hash(int a) {
+        switch (a) {
+            case 1: return "MD5";
+            case 2: return "SHA-1";
+            case 3: return "RIPEMD-160";
+            case 8: return "SHA-256";
+            case 9: return "SHA-384";
+            case 10: return "SHA-512";
+            case 11: return "SHA-224";
+            case 12: return "SHA3-256";
+            case 14: return "SHA3-512";
+            default: return "hash " + a;
+        }
+    }
+
+    static String curve(String oid) {
+        switch (oid) {
+            case "1.2.840.10045.3.1.7": return "NIST P-256";
+            case "1.3.132.0.34": return "NIST P-384";
+            case "1.3.132.0.35": return "NIST P-521";
+            case "1.3.36.3.3.2.8.1.1.7": return "Brainpool P256r1";
+            case "1.3.36.3.3.2.8.1.1.11": return "Brainpool P384r1";
+            case "1.3.36.3.3.2.8.1.1.13": return "Brainpool P512r1";
+            case "1.3.6.1.4.1.3029.1.5.1": return "Curve25519";
+            case "1.3.6.1.4.1.11591.15.1": return "Ed25519";
+            case "1.3.132.0.10": return "secp256k1";
+            default: return "curve " + oid;
+        }
+    }
 }
