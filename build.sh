@@ -4,7 +4,7 @@
 #   ./build.sh jar html   only these; the choices are jar, html, windows, android
 set -eu
 cd "$(dirname "$0")"
-VERSION=1.0.0
+VERSION=1.1.0
 mkdir -p dist
 want() { case " $WHAT " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 WHAT=${*:-jar html windows android}

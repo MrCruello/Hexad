@@ -139,14 +139,19 @@ fun Hex(level: Int, modifier: Modifier = Modifier.size(24.dp)) {
 }
 
 @Composable
-fun Note(tone: Tone, title: String, body: String? = null) {
+fun colors(tone: Tone): Pair<Color, Color> {
     val dark = isSystemInDarkTheme()
-    val (back, ink) = when (tone) {
+    return when (tone) {
         Tone.GOOD -> if (dark) Color(0xFF17342A) to Color(0xFF7FD6A5) else Color(0xFFE2F3E9) to Color(0xFF14693F)
         Tone.WARN -> if (dark) Color(0xFF3A2D12) to Color(0xFFF0C46B) else Color(0xFFFDF0D3) to Color(0xFF7A4B00)
         Tone.BAD -> if (dark) Color(0xFF431D20) to Color(0xFFFF9C98) else Color(0xFFFDE6E5) to Color(0xFFA11D24)
         Tone.PLAIN -> MaterialTheme.colorScheme.surfaceContainer to MaterialTheme.colorScheme.onSurface
     }
+}
+
+@Composable
+fun Note(tone: Tone, title: String, body: String? = null) {
+    val (back, ink) = colors(tone)
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(back).padding(12.dp)
         .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
         Text(title, color = ink, fontWeight = if (body == null) FontWeight.Normal else FontWeight.SemiBold)
@@ -229,6 +234,7 @@ fun Results(model: Model, w: Work) {
     val o = w.outcome ?: return
     o.note?.let { Note(it.first, it.second) }
     o.signatures?.let { Signatures(it, o.encrypted?.encrypted() == true) }
+    o.encrypted?.warnings()?.forEach { Note(Tone.WARN, it) }
     o.encrypted?.let {
         if (it.encrypted()) Hint("Encrypted with ${it.cipher()}. ${if (it.postQuantumEncryption()) "Post-quantum." else "Not post-quantum."}")
     }

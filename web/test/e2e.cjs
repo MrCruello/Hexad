@@ -31,6 +31,7 @@ function jar(args, code = 0) {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 1200, height: 860 }, deviceScaleFactor: 2, acceptDownloads: true });
   const page = await ctx.newPage();
+  page.setDefaultTimeout(15000);
   const problems = [];
   const requests = [];
   page.on('pageerror', (e) => problems.push(`error: ${e.message}`));
@@ -76,6 +77,9 @@ function jar(args, code = 0) {
 
   let alice;
   await step('exchange public keys with the JAR', async () => {
+    await page.locator('.items button', { hasText: 'Bob' }).click();
+    await save(btn('Save public key'), 'bob.asc');
+    jar(['import', file('bob.asc')]);
     await page.locator('.items button', { hasText: 'Alice' }).click();
     await save(btn('Save public key'), 'alice.asc');
     alice = jar(['import', file('alice.asc')]).toString().trim();
@@ -92,6 +96,12 @@ function jar(args, code = 0) {
     await page.getByText('You marked this fingerprint').waitFor();
     await shot('3-carol');
     fs.writeFileSync(file('carol.fpr'), carol);
+    const frank = jar(['generate', 'v4', 'Frank']).toString().trim();
+    jar(['export', frank, '--out', file('frank.asc')]);
+    await btn('Import').click();
+    await dlg.getByLabel('Key text').fill(fs.readFileSync(file('frank.asc'), 'utf8'));
+    await btn('Import', dlg).click();
+    await page.getByRole('region', { name: /Frank/ }).waitFor();
   });
   const carol = fs.readFileSync(file('carol.fpr'), 'utf8');
 
@@ -115,6 +125,104 @@ function jar(args, code = 0) {
     await shot('4-encrypt');
     assert.equal(jar(['decrypt', file('m.asc')]).toString(), 'Grüße, 世界');
   });
+
+  await step('look at the structure of a recipient without losing the text', async () => {
+    await page.getByLabel('Text to encrypt').fill('still here');
+    await page.getByRole('checkbox', { name: /Carol/ }).uncheck();
+    await btn('Structure of Carol <carol@example.org>').click();
+    const text = await dlg.innerText();
+    for (const t of ['ML-KEM-1024+X448', 'used for this message', 'AES-256 OCB (SEIPD v2)', 'You marked this fingerprint', 'Primary key']) assert.ok(text.includes(t), `${t} in ${text}`);
+    assert.equal(await dlg.locator('.part.used').count(), 1);
+    // The JAR must say the same about every part.
+    const said = jar(['inspect-key', carol]).toString();
+    for (const f of await dlg.locator('.part .code').allInnerTexts()) assert.ok(said.includes(f), f);
+    assert.equal(await dlg.evaluate((d) => d.scrollTop), 0, 'must open at the top');
+    await shot('4b-structure');
+    await btn('Add as recipient', dlg).click();
+    await dlg.waitFor({ state: 'detached' });
+    await page.getByRole('checkbox', { name: /Carol/, checked: true }).waitFor();
+    assert.equal(await page.getByLabel('Text to encrypt').inputValue(), 'still here');
+    await btn('Structure of Frank').click();
+    await dlg.getByText('not safe against quantum computers').waitFor();
+    await btn('Mark as verified', dlg).click();
+    await dlg.getByText('You marked this fingerprint').waitFor();
+    await btn('Cancel', dlg).click();
+    assert.equal(await page.getByLabel('Text to encrypt').inputValue(), 'still here');
+  });
+
+  await step('more options: two signers, hidden recipients, two passwords, expiry', async () => {
+    await page.getByText('More options').click();
+    await page.getByLabel('Sign as').selectOption(alice);
+    await page.getByLabel('Passphrase of the signing key').fill(PASS);
+    await page.getByRole('group', { name: 'Also sign with' }).getByRole('checkbox', { name: /Bob/ }).check();
+    await page.getByLabel(/Signature expires/).fill('2090-01-02');
+    await page.getByRole('checkbox', { name: /Do not say who/ }).check();
+    await page.getByRole('checkbox', { name: /Compress/ }).check();
+    await page.getByLabel(/^Password \(/).fill('first word');
+    await btn('Add another password').click();
+    await page.getByLabel('Password 2').fill('message word');
+    await btn('Encrypt', page.getByRole('main')).click();
+    await page.getByLabel('Result').waitFor();
+    await shot('4c-options');
+    fs.writeFileSync(file('o.asc'), await page.getByLabel('Result').inputValue());
+    assert.equal(jar(['decrypt', file('o.asc')]).toString(), 'still here');
+    assert.equal(jar(['decrypt', file('o.asc'), '--password-file', file('word')]).toString(), 'still here');
+    await nav('Decrypt');
+    await page.getByLabel('Message', { exact: true }).fill(fs.readFileSync(file('o.asc'), 'utf8'));
+    await page.getByLabel('Message password').or(page.getByLabel('Or the message password')).fill('message word');
+    await btn('Decrypt', page.getByRole('main')).click();
+    await page.locator('.out').waitFor();
+    assert.equal(await page.getByText(/^Valid signature/).count(), 2);
+  });
+
+  await step('names, subkeys, revocation certificate, certifying', async () => {
+    await nav('Keys');
+    await page.locator('.items button', { hasText: 'Alice' }).click();
+    await btn('Names').click();
+    await btn('Add a name', dlg).click();
+    await dlg.getByLabel('Name', { exact: true }).fill('Alice Work');
+    await dlg.getByLabel('Passphrase').fill(PASS);
+    await btn('Add', dlg).click();
+    await dlg.getByText('Alice Work').waitFor();
+    await shot('8-names');
+    await btn('Close', dlg).click();
+    await btn('Subkeys').click();
+    await dlg.getByRole('listitem').filter({ hasText: 'encrypts' }).getByRole('button', { name: 'Replace' }).click();
+    await dlg.getByLabel('Type').selectOption('mlkem1024');
+    await dlg.getByLabel('Passphrase').fill(PASS);
+    await btn('Replace', dlg).click();
+    await dlg.getByText('ML-KEM-1024').waitFor();
+    await dlg.getByText(/revoked/).waitFor();
+    await shot('9-subkeys');
+    await btn('Close', dlg).click();
+    await btn('Structure').click();
+    await dlg.getByText('Alice Work').waitFor();
+    await btn('Close', dlg).click();
+    await btn('Revocation certificate').click();
+    await dlg.getByLabel('Passphrase').fill(PASS);
+    assert.match(await save(btn('Save', dlg), 'rev.asc'), /REVOCATION/);
+    await save(btn('Save public key'), 'alice2.asc');
+    jar(['import', file('alice2.asc')]);
+    assert.match(jar(['inspect-key', alice]).toString(), /Alice Work[^]*ML-KEM-1024/);
+    await page.locator('.items button', { hasText: 'Carol' }).click();
+    await btn('Certify').click();
+    await dlg.getByLabel('Certify as').selectOption(alice);
+    await dlg.getByLabel('Passphrase').fill(PASS);
+    await btn('Certify', dlg).click();
+    await dlg.waitFor({ state: 'detached' });
+    await btn('Structure').click();
+    await dlg.getByText(/Certified by Alice.*private/).waitFor();
+    await btn('Close', dlg).click();
+    await btn('Import').click();
+    await dlg.getByLabel('Key text').fill(fs.readFileSync(file('alice2.asc'), 'utf8'));
+    await btn('Check the structure first', dlg).click();
+    await page.getByRole('dialog', { name: 'Key structure' }).getByText('Alice Work').waitFor();
+    await btn('Close', page.getByRole('dialog', { name: 'Key structure' })).click();
+    await btn('Cancel', dlg).click();
+  });
+
+  await step('default key (mldsa87)', () => create('Dora', 'mldsa87', null));
+  await step('highest security key (max)', () => create('Max', 'max', null));
 
   await step('open a signed message from the JAR', async () => {
     fs.writeFileSync(file('t.txt'), 'Hello <b>Alice</b>\n');

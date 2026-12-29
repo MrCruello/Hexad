@@ -35,7 +35,7 @@ import app.hexad.core.Keyring;
 
 /** Operates the real window. Needs a display, for example: xvfb-run gradle :desktop:test */
 class WindowTest {
-    private static final long WAIT = 60_000;
+    private static final long WAIT = 20_000;
     @TempDir Path dir;
     private MainWindow w;
 
@@ -166,6 +166,7 @@ class WindowTest {
             && l.getText().startsWith("<html><b>Bob") && l.getClientProperty("html") == null);
         click("Mark as verified");
         shot("3-keys");
+        KeyInfo bob = ring.generate(app.hexad.core.KeyProfile.CURVE448, "Bobby", null, null);
         assertTrue(ring.get(eve.fingerprint()).verified());
 
         click("Encrypt");
@@ -184,6 +185,22 @@ class WindowTest {
             c.setSelectedIndex(1);
             return null;
         });
+        // The structure of a recipient, on top of the page and without losing the text.
+        press("Structure of Alice <alice@example.org>");
+        await("mark", c -> c instanceof javax.swing.JLabel l && "used for this message".equals(l.getText()));
+        see("Messages are encrypted to this part.");
+        see("AES-256 OCB (SEIPD v2)");
+        shot("4a-structure");
+        click("Remove as recipient");
+        noDialog();
+        assertFalse(((AbstractButton) look(c -> c instanceof javax.swing.JCheckBox b
+            && b.getText().equals("Alice <alice@example.org>"))).isSelected());
+        press("Structure of Alice <alice@example.org>");
+        click("Add as recipient");
+        noDialog();
+        see("Every recipient key resists");
+        assertEquals("Grüße, 世界", see("Grüße"));
+
         type("Passphrase of the signing key", "nope");
         action("Encrypt");
         see("Wrong passphrase for this key.");
@@ -191,6 +208,39 @@ class WindowTest {
         action("Encrypt");
         String message = see("-----BEGIN PGP MESSAGE-----");
         shot("4-encrypt");
+
+        Keyring reader = new Keyring(dir.resolve("reader").toFile());
+        for (KeyInfo k : ring.list()) reader.importKeys(new java.io.ByteArrayInputStream((k.secret()
+            ? ring.exportSecret(k.fingerprint()) : ring.exportPublic(k.fingerprint())).getBytes("UTF-8")));
+        click("More options");
+        click("Also sign as " + bob.name());
+        type("Signature expires (optional)", "2090-01-02");
+        click("Do not say who can open it");
+        click("Compress");
+        type("Password (optional)", "one");
+        click("Add another password");
+        type("Password 2", "two");
+        shot("4b-options");
+        action("Encrypt");
+        app.hexad.core.Engine engine = new app.hexad.core.Engine(reader);
+        long end = System.currentTimeMillis() + WAIT;
+        while (true) {
+            String m = see("-----BEGIN PGP MESSAGE-----");
+            if (!m.equals(message)) {
+                assertTrue(engine.inspect(new java.io.ByteArrayInputStream(m.getBytes())).recipients().contains("hidden recipient"));
+                var o = new java.io.ByteArrayOutputStream();
+                var got = engine.decrypt(new java.io.ByteArrayInputStream(m.getBytes()), o, null, "two".toCharArray());
+                assertEquals("Grüße, 世界", o.toString(java.nio.charset.StandardCharsets.UTF_8));
+                assertEquals(2, got.signatures().stream().filter(x -> x.status().isValid()).count());
+                break;
+            }
+            assertTrue(System.currentTimeMillis() < end);
+            Thread.sleep(50);
+        }
+        click("Do not say who can open it");
+        type("Password (optional)", "");
+        type("Password 2", "");
+        click("Fewer options");
 
         edt(() -> { w.go("Decrypt"); return null; });
         type("Message", message);
@@ -249,13 +299,57 @@ class WindowTest {
         see("Valid signature from a verified key");
 
         edt(() -> { w.go("Keys"); return null; });
-        edt(() -> {
-            javax.swing.JList<?> l = (javax.swing.JList<?>) find(w, c -> c instanceof javax.swing.JList);
-            for (int i = 0; i < l.getModel().getSize(); i++) {
-                if (((KeyInfo) l.getModel().getElementAt(i)).name().startsWith("Alice")) l.setSelectedIndex(i);
-            }
-            return null;
-        });
+        select("Alice");
+        click("Names…");
+        click("Add a name…");
+        type("Name", "Alice Work");
+        type("Passphrase", "wrong");
+        click("Add");
+        see("Wrong passphrase");
+        type("Passphrase", "correct horse");
+        click("Add");
+        see("Alice Work");
+        shot("7a-names");
+        click("Close");
+        noDialog();
+        click("Subkeys…");
+        see("ML-KEM-1024+X448 (encrypt)");
+        edt(() -> null);
+        shot("7b-subkeys");
+        shot("7b-subkeys");
+        click("Add a subkey…");
+        type("Passphrase", "correct horse");
+        click("Add");
+        await("three subkeys", c -> c instanceof Container k && count(k, "Replace…") == 3);
+        click("Close");
+        noDialog();
+        assertEquals(3, ring.get(alice.fingerprint()).subkeys().size());
+        click("Revocation certificate…");
+        type("Passphrase", "correct horse");
+        click("Save");
+        File rev = dir.resolve("rev.asc").toFile();
+        choose(rev);
+        noDialog();
+        assertTrue(Files.readString(rev.toPath()).contains("BEGIN PGP"));
+        select("<html><b>Bob");
+        click("Certify…");
+        type("Passphrase", "correct horse");
+        shot("7c-certify");
+        click("Certify");
+        noDialog();
+        assertEquals(1, ring.inspect(eve.fingerprint()).names().get(0).certifications().size());
+        click("Structure…");
+        see("Certified by ");
+        click("Close");
+        noDialog();
+        click("Import…");
+        type("Key text", other.exportPublic(eve.fingerprint()));
+        click("Check the structure first…");
+        see("You marked this fingerprint");
+        click("Close");
+        click("Cancel");
+        noDialog();
+        select("Alice");
         click("Change expiry…");
         type("Passphrase", "correct horse");
         type("Expiry date", "soon");
@@ -286,6 +380,32 @@ class WindowTest {
         noDialog();
         assertFalse(ring.list().stream().anyMatch(k -> k.name().startsWith("Alice")));
         edt(() -> { w.dispose(); return null; });
+    }
+
+    private void select(String name) throws Exception {
+        edt(() -> {
+            javax.swing.JList<?> l = (javax.swing.JList<?>) find(w, c -> c instanceof javax.swing.JList);
+            for (int i = 0; i < l.getModel().getSize(); i++) {
+                if (((KeyInfo) l.getModel().getElementAt(i)).name().startsWith(name)) l.setSelectedIndex(i);
+            }
+            return null;
+        });
+    }
+
+    private void press(String accessibleName) throws Exception {
+        AbstractButton b = (AbstractButton) await("button " + accessibleName, c -> c instanceof AbstractButton
+            && accessibleName.equals(c.getAccessibleContext().getAccessibleName()));
+        SwingUtilities.invokeLater(b::doClick);
+        edt(() -> null);
+    }
+
+    private static int count(Container in, String button) {
+        int n = 0;
+        for (Component c : in.getComponents()) {
+            if (c instanceof AbstractButton b && button.equals(b.getText())) n++;
+            if (c instanceof Container k) n += count(k, button);
+        }
+        return n;
     }
 
     /** The page's own button, not the section button of the same name. */

@@ -280,15 +280,15 @@ final class Ui {
 
     interface Submit { void run() throws Exception; }
 
-    /** A form dialog. It stays open and shows the message if {@code submit} fails. True once it succeeded. */
+    /** A form dialog; without {@code ok} it can only be closed. It stays open and shows the message if {@code submit} fails. True once it succeeded. */
     static boolean dialog(Component owner, String title, JComponent body, String ok, Submit submit) {
         Window w = owner instanceof Window x ? x : SwingUtilities.getWindowAncestor(owner);
         JDialog d = new JDialog(w, title, Dialog.ModalityType.APPLICATION_MODAL);
         boolean[] result = new boolean[1];
         Column problem = new Column();
-        JButton cancel = button("Cancel", d::dispose);
+        JButton cancel = button(ok == null ? "Close" : "Cancel", d::dispose);
         JButton[] act = new JButton[1];
-        act[0] = mainButton(ok, () -> {
+        act[0] = mainButton(ok == null ? "" : ok, () -> {
             if (submit == null) { result[0] = true; d.dispose(); return; }
             cancel.setEnabled(false);
             d.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);
@@ -303,11 +303,11 @@ final class Ui {
         });
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.TRAILING, 8, 0));
         buttons.add(cancel);
-        buttons.add(act[0]);
+        if (ok != null) buttons.add(act[0]);
         Column all = new Column().put(title(title)).put(body).put(problem).put(buttons);
         all.setBorder(BorderFactory.createEmptyBorder(18, 20, 16, 20));
         d.setContentPane(all);
-        d.getRootPane().setDefaultButton(act[0]);
+        d.getRootPane().setDefaultButton(ok == null ? cancel : act[0]);
         d.getRootPane().registerKeyboardAction(e -> { if (cancel.isEnabled()) d.dispose(); },
             javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_ESCAPE, 0), JComponent.WHEN_IN_FOCUSED_WINDOW);
         d.pack();
@@ -317,6 +317,27 @@ final class Ui {
         d.setLocationRelativeTo(w);
         d.setVisible(true);
         return result[0];
+    }
+
+    /** A tall dialog whose content scrolls. With {@code ok} null there is only a close button. */
+    static void big(Component owner, String title, Column body, String ok, Runnable choice) {
+        body.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 10));
+        javax.swing.JScrollPane s = scroll(body);
+        s.setPreferredSize(KeyDialogs.BIG);
+        SwingUtilities.invokeLater(() -> { refresh(body); s.getVerticalScrollBar().setValue(0); });
+        if (dialog(owner, title, s, ok, null) && choice != null) choice.run();
+    }
+
+    /** Shows entries as they are, without treating any as markup. */
+    static <T> void plainText(javax.swing.JComboBox<T> box) {
+        box.setRenderer((l, x, i, sel, focus) -> {
+            JLabel r = label(String.valueOf(x));
+            r.setOpaque(i >= 0);
+            r.setBorder(BorderFactory.createEmptyBorder(3, 6, 3, 6));
+            r.setBackground(sel ? l.getSelectionBackground() : l.getBackground());
+            r.setForeground(sel && i >= 0 ? l.getSelectionForeground() : l.getForeground());
+            return r;
+        });
     }
 
     static boolean confirm(Component owner, String title, String text, String ok) {

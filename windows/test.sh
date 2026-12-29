@@ -16,7 +16,7 @@ cli() { wine "$APP/hexad-cli.exe" "$@"; }
 jar() { java -jar dist/hexad.jar "$@" --home "$T/linux"; }
 W="Z:${T//\//\\}"
 printf 'correct horse' > "$T/pass"
-A=$(cli generate mldsa65 "Alice <a@example.org>" --passphrase-file "$W\\pass" | tr -d '\r')
+A=$(cli generate mldsa87 "Alice <a@example.org>" --passphrase-file "$W\\pass" | tr -d '\r')
 B=$(jar generate mldsa87 "Bob <b@example.org>" --passphrase-file "$T/pass")
 cli export "$A" --out "$W\\a.asc"; jar export "$B" --out "$T/b.asc"
 cli import "$W\\b.asc" >/dev/null; jar import "$T/a.asc" >/dev/null

@@ -218,6 +218,7 @@ final class ReadPage extends JPanel implements MainWindow.Page {
 
     private void result(DecryptResult r) {
         signatures(r.signatures(), r.encrypted());
+        for (String w : r.warnings()) out.put(Ui.note(Ui.Tone.WARN, w, null));
         if (r.encrypted()) {
             out.put(Ui.hint("Encrypted with " + r.cipher() + ". "
                 + (r.postQuantumEncryption() ? "Post-quantum." : "Not post-quantum.")));

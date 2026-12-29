@@ -109,7 +109,7 @@ class AppTest {
         see("No keys yet"); shot("1-empty")
         // Dialogs are tested on a device (android/device-test.py): here their text cursor keeps Compose busy forever.
         ui.runOnIdle {
-            val k = model.ring.generate(KeyProfile.MLDSA65, "Alice <alice@example.org>", pass.toCharArray(), null)
+            val k = model.ring.generate(KeyProfile.DEFAULT, "Alice <alice@example.org>", pass.toCharArray(), null)
             model.refresh()
             model.selected = k.fingerprint()
         }
@@ -147,6 +147,34 @@ class AppTest {
         val r = engine.decrypt(message.byteInputStream(), plain, null, null)
         assertEquals("Grüße, 世界", plain.toString("UTF-8"))
         assertEquals(SignatureResult.Status.VALID_UNVERIFIED, r.signatures().single().status())
+
+        // Two signers, hidden recipient, a second password and an expiry date.
+        ui.runOnIdle {
+            val second = model.ring.generate(KeyProfile.V4, "Second", null, null)
+            friend.importKeys(model.ring.exportPublic(second.fingerprint()).byteInputStream())
+            model.refresh()
+            model.encrypt.also[second.fingerprint()] = ""
+            model.morePasswords.add("two")
+            model.hideRecipients = true
+            model.compress = true
+            model.encrypt.signatureExpires = "2090-01-02"
+        }
+        press("More options")
+        see("Do not say who can open it")
+        shot("3b-options")
+        press("Encrypt")
+        until("second message") { model.encrypt.outcome?.text.let { it != null && it != message } }
+        val both = model.encrypt.outcome!!.text!!
+        assertEquals(listOf("hidden recipient"), engine.inspect(both.byteInputStream()).recipients())
+        val again = engine.decrypt(both.byteInputStream(), ByteArrayOutputStream(), null, "two".toCharArray())
+        assertEquals(2, again.signatures().count { it.status().isValid })
+        press("Fewer options")
+        ui.runOnIdle {
+            model.encrypt.also.clear(); model.morePasswords.clear(); model.hideRecipients = false
+            model.encrypt.signatureExpires = "soon"; model.encrypt()
+            assertTrue(model.encrypt.error!!.contains("year-month-day"))
+            model.encrypt.signatureExpires = ""
+        }
 
         // A message shared from another app opens on the right page.
         val o = ByteArrayOutputStream()

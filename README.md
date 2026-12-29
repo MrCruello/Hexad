@@ -5,8 +5,8 @@ post-quantum algorithms of RFC 9980, and encrypts, decrypts, signs and verifies 
 
 | Version | File | Runs on |
 |---|---|---|
-| Windows | `Hexad-1.0.0-setup.exe` or `Hexad-1.0.0-portable.zip` | Windows 10 and 11, 64 bit. Java is included. |
-| Android | `Hexad-1.0.0.apk` | Android 8 and later |
+| Windows | `Hexad-1.1.0-setup.exe` or `Hexad-1.1.0-portable.zip` | Windows 10 and 11, 64 bit. Java is included. |
+| Android | `Hexad-1.1.0.apk` | Android 8 and later |
 | Browser | `hexad.html` | A current Firefox, Chrome, Edge or Safari. One file, opened from disk. |
 | Java | `hexad.jar` | Any system with Java 17 or later: `java -jar hexad.jar` |
 
@@ -16,22 +16,52 @@ Keys, backups and messages can be exchanged between all four.
 
 | Name | Signing | Encryption |
 |---|---|---|
-| `mldsa65` (default) | ML-DSA-65 + Ed25519 | ML-KEM-768 + X25519 |
-| `mldsa87` | ML-DSA-87 + Ed448 | ML-KEM-1024 + X448 |
-| `slhdsa128s`, `slhdsa128f` | SLH-DSA-SHAKE-128s / 128f | ML-KEM-768 + X25519 |
+| `max` | ML-DSA-87 + Ed448, under an SLH-DSA-SHAKE-256s identity key | ML-KEM-1024 + X448 |
+| `mldsa87` (default) | ML-DSA-87 + Ed448 | ML-KEM-1024 + X448 |
 | `slhdsa256s` | SLH-DSA-SHAKE-256s | ML-KEM-1024 + X448 |
-| `curve25519` | Ed25519 (classical) | X25519 (classical) |
+| `mldsa65` | ML-DSA-65 + Ed25519 | ML-KEM-768 + X25519 |
+| `slhdsa128s`, `slhdsa128f` | SLH-DSA-SHAKE-128s / 128f | ML-KEM-768 + X25519 |
 
-Version 4 keys (RSA, ECC), such as those from GnuPG, can be imported and used, but not created.
+The list runs from the strongest down. `max` rests your identity on hash functions alone while everyday signing stays
+fast. RFC 9980 obliges programs to support the algorithms of `mldsa65` and only recommends those of `mldsa87`, so
+choose `mldsa65` if somebody cannot read your key.
+
+For compatibility there are also:
+
+| Name | Signing | Encryption |
+|---|---|---|
+| `curve448` | Ed448 (classical) | X448 (classical) |
+| `curve25519` | Ed25519 (classical) | X25519 (classical) |
+| `v4-mlkem768`, version 4 | Ed25519 (classical) | ML-KEM-768 + X25519 |
+| `v4`, version 4, works with GnuPG | Ed25519 (classical) | X25519 (classical) |
+
+Other version 4 keys (RSA, ECC), such as those from GnuPG, can be imported, used and changed. They can also be given a
+post-quantum encryption subkey.
+
 A filled hexagon marks a post-quantum key, a half one a partly post-quantum key, an outline a classical key.
+
+## What it can do
+
+- **Key structure:** the "Structure" button beside every recipient shows how the key is built, which part a message
+  would be encrypted to and why, what the key accepts, and any problems. Also for a key file before you import it.
+- **Messages:** several signers, several passwords, hidden recipients, signatures that expire, signatures over text,
+  optional compression. Padding hides the exact size, and signatures name the recipients so that nobody can pass them
+  on as meant for others.
+- **Keys:** add, replace and revoke subkeys and names, change expiry, save a revocation certificate, certify the keys
+  of others, privately or for all to see.
+
+[`interop/CONFORMANCE.md`](interop/CONFORMANCE.md) lists the rules of both RFCs with the test for each.
+Left out on purpose: creating RSA, DSA, ElGamal and version 3 keys, encrypting with old ciphers, opening messages
+without protection against tampering, photo IDs, trust levels and notations.
 
 ## Command line
 
 `java -jar hexad.jar help`, or `hexad-cli help` on Windows, lists all commands. With no arguments the window opens.
 
 ```
-java -jar hexad.jar generate mldsa65 "Alice <alice@example.org>"
+java -jar hexad.jar generate mldsa87 "Alice <alice@example.org>"
 java -jar hexad.jar encrypt report.pdf --to Bob --sign Alice --out report.pdf.pgp
+java -jar hexad.jar inspect-key Bob
 java -jar hexad.jar decrypt report.pdf.pgp --out report.pdf
 ```
 
@@ -63,7 +93,8 @@ Secret keys are locked with the passphrase (Argon2id and AES-256-OCB) unless you
   a passphrase there.
 - **The browser version does not record file names** inside encrypted files. It takes the name from the encrypted
   file, so `a.pdf.pgp` becomes `a.pdf`.
-- **SLH-DSA signing is slow**, above all `slhdsa256s` in the browser and on phones.
+- **SLH-DSA signing is slow**, above all `slhdsa256s` in the browser and on phones. Creating a `max` key takes longer
+  for the same reason, but using it does not.
 - **Windows shows a SmartScreen warning**, because the programs carry no code signing certificate.
 
 ## Building

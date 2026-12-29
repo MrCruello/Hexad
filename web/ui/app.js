@@ -2,14 +2,35 @@
 /* The page. All text from keys and messages is added as text nodes, never as HTML. */
 
 const NAME = 'Hexad';
+// Strongest first. The same list as KeyProfile.java and suite.rs.
 const PROFILES = [
-  ['mldsa65', 'ML-DSA-65 + Ed25519 / ML-KEM-768 + X25519', 'Recommended. Post-quantum, and the suite every RFC 9980 program must support.'],
-  ['mldsa87', 'ML-DSA-87 + Ed448 / ML-KEM-1024 + X448', 'Higher security level. Larger keys and signatures.'],
-  ['slhdsa128s', 'SLH-DSA-SHAKE-128s / ML-KEM-768 + X25519', 'Hash-based signatures, small variant. Signing is slow.'],
-  ['slhdsa128f', 'SLH-DSA-SHAKE-128f / ML-KEM-768 + X25519', 'Hash-based signatures, fast variant. Signatures are about 17 KB.'],
-  ['slhdsa256s', 'SLH-DSA-SHAKE-256s / ML-KEM-1024 + X448', 'Hash-based signatures at the highest level. Signing is very slow.'],
-  ['curve25519', 'Ed25519 / X25519', 'Classical v6 key. Small and fast, but not safe against quantum computers.'],
+  ['max', 'Maximum: SLH-DSA-SHAKE-256s, ML-DSA-87 + Ed448 / ML-KEM-1024 + X448', 'The strongest. Your identity rests on hash functions alone, everyday signing stays fast. Creating it is slow.'],
+  ['mldsa87', 'ML-DSA-87 + Ed448 / ML-KEM-1024 + X448', 'Recommended. Post-quantum at the highest security level, and fast.'],
+  ['slhdsa256s', 'SLH-DSA-SHAKE-256s / ML-KEM-1024 + X448', 'Every signature rests on hash functions alone. Highest level, but signing is very slow.'],
+  ['mldsa65', 'ML-DSA-65 + Ed25519 / ML-KEM-768 + X25519', 'Widest post-quantum compatibility: every RFC 9980 program supports it. One security level lower.'],
+  ['slhdsa128s', 'SLH-DSA-SHAKE-128s / ML-KEM-768 + X25519', 'Hash-based signatures at the lowest level, small variant. Signing is slow.'],
+  ['slhdsa128f', 'SLH-DSA-SHAKE-128f / ML-KEM-768 + X25519', 'Hash-based signatures at the lowest level, fast variant. Signatures are about 17 KB.'],
+  ['curve448', 'Ed448 / X448', 'Compatibility. Strong classical key, but not safe against quantum computers.'],
+  ['curve25519', 'Ed25519 / X25519', 'Compatibility. Small, fast classical key, but not safe against quantum computers.'],
+  ['v4-mlkem768', 'Version 4: Ed25519 / ML-KEM-768 + X25519', 'Compatibility. Older key format with post-quantum encryption. Its signatures are not quantum-safe.'],
+  ['v4', 'Version 4: Ed25519 / X25519', 'Compatibility with older programs such as GnuPG. Not safe against quantum computers.'],
 ];
+const DEFAULT_PROFILE = 'mldsa87';
+// What a subkey can be made of: id, name, whether it signs. The last list is what a version 4 key may contain.
+const PARTS = [
+  ['mlkem1024', 'ML-KEM-1024 + X448', false],
+  ['mlkem768', 'ML-KEM-768 + X25519', false],
+  ['x448', 'X448', false],
+  ['x25519', 'X25519', false],
+  ['mldsa87', 'ML-DSA-87 + Ed448', true],
+  ['mldsa65', 'ML-DSA-65 + Ed25519', true],
+  ['slhdsa256s', 'SLH-DSA-SHAKE-256s', true],
+  ['slhdsa128s', 'SLH-DSA-SHAKE-128s', true],
+  ['slhdsa128f', 'SLH-DSA-SHAKE-128f', true],
+  ['ed448', 'Ed448', true],
+  ['ed25519', 'Ed25519', true],
+];
+const V4_PARTS = ['mlkem768', 'x25519', 'ed25519'];
 const SIGNATURE = {
   VALID_VERIFIED: ['good', 'Valid signature from a verified key'],
   VALID_UNVERIFIED: ['warn', "Valid signature, but you have not verified this key's fingerprint"],
@@ -17,6 +38,7 @@ const SIGNATURE = {
   KEY_EXPIRED: ['bad', 'The signing key had expired when this was signed'],
   KEY_REVOKED: ['bad', 'The signing key has been revoked'],
   SIGNATURE_EXPIRED: ['bad', 'The signature has expired'],
+  OTHER_RECIPIENT: ['bad', 'Genuine, but made for other recipients. Someone may have passed it on to you'],
   WEAK: ['bad', 'The signature uses an algorithm that is no longer considered safe'],
   INVALID: ['bad', 'INVALID signature. The content may have been altered'],
 };
@@ -255,9 +277,54 @@ function signerSelect(first) {
   return { select, pass, passField, mine };
 }
 
+/** The rarely needed choices, closed until asked for. */
+function moreOptions(signer, encrypting) {
+  const others = signer.mine.map((k) => {
+    const pass = passInput();
+    const passField = field(`Passphrase of ${nameOf(k)}`, pass);
+    const on = check(nameOf(k), { onchange: () => update() }, `${k.fingerprint.slice(0, 8)}, ${k.postQuantumSigning ? 'post-quantum' : 'classical'}`);
+    return { k, pass, passField, on, el: h('div.stack', null, on.el, passField) };
+  });
+  const update = () => {
+    for (const o of others) {
+      o.el.hidden = o.k.fingerprint === signer.select.value;
+      o.passField.hidden = !o.on.input.checked || !o.k.passphraseProtected;
+    }
+  };
+  signer.select.addEventListener('change', update);
+  update();
+  const words = h('div.stack');
+  const addWord = button('Add another password', () => words.append(field(`Password ${words.children.length + 2}`, passInput())));
+  const expires = h('input', { type: 'date', min: new Date(Date.now() + 864e5).toISOString().slice(0, 10) });
+  const hide = check('Do not say who can open it', {}, 'The message no longer names the keys it is for. Recipients with several keys may have to try each.');
+  const pad = check('Hide the exact size', { checked: true }, 'Adds a little random data. Only for recipients whose key supports the newer message format.');
+  const zip = check('Compress', {}, 'Smaller, if every recipient accepts it. The size then says something about the content.');
+  const text = check('Allow other line endings', {}, 'For text files that mail programs or other systems may convert.');
+  const el = h('details.stack', null, h('summary', null, 'More options'), h('div.stack', null,
+    others.length > 1 && h('fieldset', null, h('legend', null, 'Also sign with'), h('div.stack', null, others.map((o) => o.el))),
+    others.length > 0 && field('Signature expires (optional)', expires, 'After this day the signature no longer counts.'),
+    encrypting ? [h('fieldset', null, h('legend', null, 'More passwords'), h('div.stack', null, words, h('div.row', null, addWord))), hide.el, pad.el, zip.el] : text.el));
+  return {
+    el,
+    get asText() { return text.input.checked; },
+    /** What the engine calls MessageOptions. */
+    get(recipients, password, armor) {
+      const first = byId(signer.select.value);
+      const signers = first ? [{ fingerprint: first.fingerprint, passphrase: signer.pass.value }] : [];
+      for (const o of others) if (o.on.input.checked && o.k !== first && !o.el.hidden) signers.push({ fingerprint: o.k.fingerprint, passphrase: o.pass.value });
+      return {
+        recipients, signers, armor,
+        passwords: [password, ...[...words.querySelectorAll('input')].map((i) => i.value)].filter(Boolean),
+        hideRecipients: hide.input.checked, hideSize: pad.input.checked, compress: zip.input.checked,
+        signatureExpires: signers.length && expires.value ? Date.parse(`${expires.value}T23:59:59`) / 1000 : null,
+      };
+    },
+  };
+}
+
 function encryptPage() {
   const to = new Set();
-  const usable = state.keys.filter((k) => k.canEncrypt);
+  const usable = () => state.keys.filter((k) => k.canEncrypt);
   const src = source({ label: 'Text to encrypt', placeholder: 'Write or paste text' });
   const safety = h('div', { 'aria-live': 'polite' });
   const out = h('div.stack');
@@ -265,15 +332,27 @@ function encryptPage() {
   const list = h('ul.pick');
   const password = passInput({ oninput: () => judge() });
   const signer = signerSelect('Do not sign');
+  const more = moreOptions(signer, true);
   const armor = check('Save files as text', {}, 'Larger, but survives being pasted into a message.');
 
   function fill() {
     const q = filter.value.toLowerCase();
-    list.replaceChildren(...usable.filter((k) => to.has(k.fingerprint) || `${k.userIds.join(' ')} ${k.fingerprint}`.toLowerCase().includes(q))
-      .map((k) => h('li', null, h('label', null,
+    list.replaceChildren(...usable().filter((k) => to.has(k.fingerprint) || `${k.userIds.join(' ')} ${k.fingerprint}`.toLowerCase().includes(q))
+      .map((k) => h('li.split', null, h('label', null,
         h('input', { type: 'checkbox', checked: to.has(k.fingerprint), onchange: (e) => { if (e.target.checked) to.add(k.fingerprint); else to.delete(k.fingerprint); judge(); } }),
         hexIcon(k.postQuantumEncryption ? 2 : 0),
-        h('span.who', null, nameOf(k), h('small', null, `${shortId(k)} · ${k.postQuantumEncryption ? 'post-quantum' : 'classical'}${k.verified ? '' : ' · fingerprint not verified'}`))))));
+        h('span.who', null, nameOf(k), h('small', null, `${shortId(k)} · ${k.postQuantumEncryption ? 'post-quantum' : 'classical'}${k.verified ? '' : ' · fingerprint not verified'}`))),
+        h('button.btn.small', { type: 'button', 'aria-label': `Structure of ${nameOf(k)}`, onclick: () => structureOf(k) }, 'Structure'))));
+  }
+  /** Opens on top of the page, so nothing written here is lost. */
+  async function structureOf(k) {
+    const f = k.fingerprint;
+    await structureDialog(await engine.call('inspectKey', { fpr: f }), {
+      forMessage: true,
+      choice: [to.has(f) ? 'Remove as recipient' : 'Add as recipient', () => { if (!to.delete(f)) to.add(f); }],
+    });
+    fill();
+    judge();
   }
   async function judge() {
     if (!to.size && !password.value) { safety.replaceChildren(); return; }
@@ -286,18 +365,18 @@ function encryptPage() {
   }
 
   const go = button('Encrypt', () => run(go, out, signer.select.value ? 'Signing and encrypting…' : 'Encrypting…', async () => {
-    if (!to.size && !password.value) throw new Error('Choose a recipient or enter a password.');
-    const args = { recipients: [...to], password: password.value, signer: signer.select.value, signerPass: signer.pass.value };
+    const options = more.get([...to], password.value, true);
+    if (!to.size && !options.passwords.length) throw new Error('Choose a recipient or enter a password.');
     if (src.mode === 'text') {
       if (!src.text()) throw new Error('There is no text to encrypt.');
-      const r = await engine.call('encrypt', { ...args, data: utf8(src.text()), armored: true });
+      const r = await engine.call('write', { data: utf8(src.text()), options });
       return output(new TextDecoder().decode(r), 'message.asc');
     }
     if (!src.files.length) throw new Error('Choose at least one file.');
     const done = h('ul.files');
     for (const f of src.files) {
       const armored = armor.input.checked;
-      const r = await engine.call('encrypt', { ...args, data: await bytes(f), armored });
+      const r = await engine.call('write', { data: await bytes(f), options: { ...options, armor: armored } });
       const name = `${f.name}.${armored ? 'asc' : 'pgp'}`;
       done.append(h('li', null, h('span', null, `${name} (${size(r.length)})`), button('Save', () => download(r, name))));
     }
@@ -309,13 +388,14 @@ function encryptPage() {
     h('div.panel.stack', null, src.el),
     h('div.panel.stack.side', null,
       h('fieldset', null, h('legend', null, 'Who can open it'),
-        usable.length ? h('div.stack', null, usable.length > 5 && filter, list)
+        usable().length ? h('div.stack', null, usable().length > 5 && filter, list)
           : note('', 'No keys to encrypt to yet', h('div.row', null, 'Create your own or import someone else\'s.', button('Go to keys', () => goKeys())))),
       field('Password (optional)', password, 'Also lets anyone with this password open it.'),
       safety,
       field('Sign as', signer.select, signer.mine.length ? null : 'You need a secret key of your own to sign.'),
       signer.passField,
-      armor.el),
+      armor.el,
+      more.el),
     h('div.stack', null, go, out))];
 }
 const goKeys = () => go('keys');
@@ -323,17 +403,18 @@ const goKeys = () => go('keys');
 function signPage() {
   const src = source({ label: 'Text to sign', placeholder: 'Write or paste text' });
   const signer = signerSelect();
+  const more = moreOptions(signer, false);
   const out = h('div.stack');
   const go = button('Sign', () => run(go, out, 'Signing…', async () => {
-    const args = { signer: signer.select.value, pass: signer.pass.value };
+    const options = more.get([], '', false);
     if (src.mode === 'text') {
       if (!src.text()) throw new Error('There is no text to sign.');
-      return output(await engine.call('signCleartext', { ...args, text: src.text() }), 'signed.txt.asc');
+      return output(await engine.call('signReadable', { text: src.text(), options }), 'signed.txt.asc');
     }
     if (!src.files.length) throw new Error('Choose at least one file.');
     const done = h('ul.files');
     for (const f of src.files) {
-      const r = await engine.call('signDetached', { ...args, data: await bytes(f), armored: false });
+      const r = await engine.call('signSeparately', { data: await bytes(f), text: more.asText, options });
       done.append(h('li', null, h('span', null, `${f.name}.sig`), button('Save', () => download(r, `${f.name}.sig`))));
     }
     return [note('good', null, 'Signed. Send each .sig file together with its original.'), done];
@@ -343,7 +424,8 @@ function signPage() {
   }
   return [head('Sign'), h('div.two', null, h('div.panel.stack', null, src.el),
     h('div.panel.stack.side', null, field('Sign as', signer.select), signer.passField,
-      h('p.hint', null, 'Text stays readable, with the signature underneath. For files you get a separate .sig file. Signing does not hide anything.')),
+      h('p.hint', null, 'Text stays readable, with the signature underneath. For files you get a separate .sig file. Signing does not hide anything.'),
+      more.el),
     h('div.stack', null, go, out))];
 }
 
@@ -436,7 +518,7 @@ function decryptPage() {
     const r = await engine.call('decrypt', { data, keyPass: keyPass.value, password: password.value });
     keyPass.value = password.value = '';
     const name = src.mode === 'file' ? plainName(src.files[0].name) : 'message.txt';
-    return [signatures(r.info.signatures, r.info.encrypted),
+    return [signatures(r.info.signatures, r.info.encrypted), ...r.info.warnings.map((w) => note('warn', null, w)),
       r.info.encrypted && h('p.hint', null, `Encrypted with ${r.info.cipher}. ${r.info.postQuantumEncryption ? 'Post-quantum.' : 'Not post-quantum.'}`),
       content(r.data, name, r.info.fileName)].flat();
   }), 'main');
@@ -458,7 +540,7 @@ async function importKeys(data) {
 }
 
 function fingerprint(fpr) {
-  return h('div.fpr', { role: 'img', 'aria-label': `Fingerprint ${fpr.match(/.{4}/g).join(' ')}` }, fpr.match(/.{4}/g).map((g) => h('span', null, g)));
+  return h(fpr.length === 40 ? 'div.fpr.short' : 'div.fpr', { role: 'img', 'aria-label': `Fingerprint ${fpr.match(/.{4}/g).join(' ')}` }, fpr.match(/.{4}/g).map((g) => h('span', null, g)));
 }
 
 function keysPage() {
@@ -481,6 +563,7 @@ function keysPage() {
 }
 
 function keyDetail(k) {
+  const live = k.status !== 'REVOKED';
   const status = k.status === 'VALID' ? null
     : note('bad', statusText(k), { REVOKED: 'This key was withdrawn by its owner. Do not use it for new messages.', EXPIRED: 'This key is past its expiry date.', INVALID: 'This key has no usable self-signature.' }[k.status]);
   const act = (op, args) => async () => {
@@ -504,12 +587,16 @@ function keyDetail(k) {
     h('div.row', null,
       button('Copy public key', async (e) => { const b = e.target; const t = await engine.call('exportPublic', { fpr: k.fingerprint }); copyButton(() => t).click(); b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy public key'; }, 1500); }),
       button('Save public key', async () => download(utf8(await engine.call('exportPublic', { fpr: k.fingerprint })), fileFor(k, 'public'))),
-      k.secret && button('Save secret key', () => exportSecret(k))),
+      k.secret && button('Save secret key', () => exportSecret(k)),
+      button('Structure', () => structurePage(k))),
     k.secret && h('div.row', null,
       button('Change passphrase', () => passphraseDialog(k)),
-      k.version === 6 && k.status !== 'REVOKED' && button('Change expiry', () => expiryDialog(k)),
-      k.status !== 'REVOKED' && button('Revoke', () => revokeDialog(k), 'danger')),
-    h('div.row', null, button('Delete', () => deleteDialog(k), 'danger')));
+      live && button('Change expiry', () => expiryDialog(k)),
+      live && button('Names', () => namesDialog(k)),
+      live && button('Subkeys', () => subkeysDialog(k)),
+      live && button('Revocation certificate', () => certificateDialog(k)),
+      live && button('Revoke', () => revokeDialog(k), 'danger')),
+    h('div.row', null, !k.secret && k.status === 'VALID' && state.keys.some(certifier) && button('Certify', () => certifyDialog(k)), button('Delete', () => deleteDialog(k), 'danger')));
 }
 
 const fileFor = (k, what) => `${(nameOf(k).split(/[<@]/)[0].trim().replace(/[^\p{L}\p{N}]+/gu, '-') || 'key')}-${k.fingerprint.slice(0, 8)}-${what}.asc`;
@@ -532,7 +619,7 @@ async function exportSecret(k) {
 // ---- dialogs ---------------------------------------------------------------------------------------------
 
 /** A form in a dialog. `submit` may throw to keep it open with a message. */
-function dialog(title, body, label, submit, kind = 'main') {
+function dialog(title, body, label, submit, kind = 'main', size = '') {
   return new Promise((done) => {
     const error = h('div');
     let result = false;
@@ -547,9 +634,11 @@ function dialog(title, body, label, submit, kind = 'main') {
         try { result = (await submit()) ?? true; d.close(); } catch (x) { error.replaceChildren(note('bad', null, x.message)); } finally { ok.disabled = cancel.disabled = false; }
       },
     }, h('h1', null, title), body, error, h('div.row.end', null, cancel, ok));
-    const d = h('dialog', { 'aria-label': title, onclose: () => { d.remove(); done(result); }, oncancel: (e) => { if (ok.disabled) e.preventDefault(); } }, form);
+    const d = h(`dialog${size}`, { 'aria-label': title, onclose: () => { d.remove(); done(result); }, oncancel: (e) => { if (ok.disabled) e.preventDefault(); } }, form);
     document.body.append(d);
     d.showModal();
+    // The browser focuses the first button, which may be far down.
+    if (size) { const t = form.firstElementChild; t.tabIndex = -1; t.focus(); d.scrollTop = 0; }
   });
 }
 const alertDialog = (text) => dialog('That did not work', h('p', null, text), 'Close');
@@ -578,7 +667,10 @@ function expiryInput(current) {
 async function newKey() {
   const name = h('input', { type: 'text', autocomplete: 'name', required: true });
   const mail = h('input', { type: 'text', autocomplete: 'email', inputMode: 'email' });
-  const kind = h('select', { onchange: () => about() }, PROFILES.map(([id, label]) => h('option', { value: id }, label)));
+  const kind = h('select', { onchange: () => about() }, 
+    PROFILES.filter(([, , d]) => !d.startsWith('Compat')).map(([id, label]) => h('option', { value: id }, label)),
+    h('optgroup', { label: 'Compatibility' }, PROFILES.filter(([, , d]) => d.startsWith('Compat')).map(([id, label]) => h('option', { value: id }, label))));
+  kind.value = DEFAULT_PROFILE;
   const desc = h('p.hint');
   const about = () => { desc.textContent = PROFILES.find(([id]) => id === kind.value)[2]; };
   about();
@@ -599,11 +691,21 @@ async function newKey() {
 
 async function importDialog() {
   const src = source({ label: 'Key text', placeholder: 'Paste a key that starts with -----BEGIN PGP' });
-  const got = await dialog('Import keys', [h('p.hint', null, 'Public keys, secret keys and Hexad backups all work.'), src.el], 'Import', async () => {
+  const seen = h('div');
+  const inputs = async () => {
+    const all = src.mode === 'text' ? [utf8(src.text())] : await Promise.all(src.files.map(bytes));
+    if (!all.length || !all[0].length) throw new Error('Paste a key or choose a file.');
+    return all;
+  };
+  const look = button('Check the structure first', async () => {
+    try {
+      seen.replaceChildren();
+      for (const data of await inputs()) for (const s of await engine.call('inspectKeys', { data })) await structureDialog(s, { outside: true });
+    } catch (e) { seen.replaceChildren(note('bad', null, e.message)); }
+  });
+  const got = await dialog('Import keys', [h('p.hint', null, 'Public keys, secret keys, revocation certificates and Hexad backups all work.'), src.el, h('div.row', null, look), seen], 'Import', async () => {
     const all = [];
-    const inputs = src.mode === 'text' ? [utf8(src.text())] : await Promise.all(src.files.map(bytes));
-    if (!inputs.length || !inputs[0].length) throw new Error('Paste a key or choose a file.');
-    for (const data of inputs) all.push(...await engine.call('import', { data }));
+    for (const data of await inputs()) all.push(...await engine.call('import', { data }));
     return all;
   });
   if (!got) return;
@@ -618,7 +720,7 @@ async function change(title, k, body, label, op, args, kind) {
   const ok = await dialog(title, [body, k.passphraseProtected && field(op === 'changePassphrase' ? 'Current passphrase' : 'Passphrase', pass)].filter(Boolean).reverse(), label,
     () => engine.call(op, { fpr: k.fingerprint, pass: pass.value, ...args(pass.value) }), kind);
   if (!ok) return;
-  if (op === 'changePassphrase') state.backupDue = true;
+  if (['changePassphrase', 'addName', 'addSubkey'].includes(op)) state.backupDue = true;
   await refresh();
   render();
 }
@@ -633,12 +735,151 @@ function expiryDialog(k) {
   return change('Change expiry', k, h('div.stack', null, e.el, h('p.hint', null, 'Send your public key to your contacts again afterwards.')), 'Change', 'setExpiry', () => ({ expires: e.get() }));
 }
 
-function revokeDialog(k) {
+function revokeForm(title, k, text, op, extra) {
   const why = h('select', null, h('option', { value: '' }, 'I no longer use it'), h('option', { value: '1' }, 'Someone else may have the secret key'));
-  const text = h('input', { type: 'text' });
-  return change('Revoke this key', k, h('div.stack', null,
-    note('warn', 'This cannot be undone', 'Nobody will be able to encrypt to this key. You can still open old messages. Send the revoked public key to your contacts afterwards.'),
-    field('Reason', why), field('Note for others (optional)', text)), 'Revoke', 'revoke', () => ({ compromised: Boolean(why.value), reason: text.value }), 'danger');
+  const comment = h('input', { type: 'text' });
+  return change(title, k, h('div.stack', null, note('warn', 'This cannot be undone', `${text} Send the changed public key to your contacts afterwards.`),
+    field('Reason', why), field('Note for others (optional)', comment)), 'Revoke', op, () => ({ ...extra, compromised: Boolean(why.value), reason: comment.value }), 'danger');
+}
+const revokeDialog = (k) => revokeForm('Revoke this key', k, 'Nobody will be able to encrypt to this key. You can still open old messages.', 'revoke');
+
+// ---- key structure ---------------------------------------------------------------------------------------
+
+const lower = (x) => x.toLowerCase();
+const facts = (rows) => h('dl.facts', null, rows.filter(Boolean).map(([a, b]) => [h('dt', null, a), h('dd', null, b)]));
+const badge = (kind, text) => h(`span.badge${kind ? `.${kind}` : ''}`, null, text);
+const pretty = (f) => f.match(/.{1,4}/g).join(' ');
+
+/** Shows how a key is built. `choice` is [label, action] for adding or removing it as a recipient. */
+async function structureDialog(s, { forMessage = false, outside = false, choice = null } = {}) {
+  const main = s.names.find((n) => n.main)?.text || `Key ${s.fingerprint.slice(0, 16)}`;
+  const mark = h('div');
+  const verified = () => mark.replaceChildren(s.verified
+    ? h('p', null, '✓ You marked this fingerprint as verified.')
+    : outside ? h('p.hint', null, 'Compare every group with the owner before you trust this key.')
+      : h('div.row', null, h('span.hint.who', null, 'Compare every group with the owner, in person or by phone. Then:'),
+        button('Mark as verified', async () => {
+          await engine.call('setVerified', { fpr: s.fingerprint, on: true });
+          await refresh();
+          s.verified = true;
+          verified();
+        })));
+  verified();
+  const part = (p, i) => h('li', null, h(`div.part${p.used ? '.used' : ''}`, null,
+    h('div.row', null, h('strong', null, i ? 'Subkey' : 'Primary key'), h('span', null, `${p.algorithm}, ${p.size}`),
+      badge(p.postQuantum ? 'good' : 'warn', p.postQuantum ? 'post-quantum' : 'classical'),
+      p.status !== 'VALID' && badge('bad', lower(p.status)),
+      p.used && badge('used', forMessage ? 'used for this message' : 'used for messages')),
+    h('p.code', null, pretty(p.fingerprint)),
+    facts([['Purpose', p.purpose || [p.certifies && 'certify', p.signs && 'sign', p.encrypts && 'encrypt'].filter(Boolean).join(', ') || 'none'],
+      ['Version', p.version], ['Created', day(p.created)], ['Expires', p.expires ? day(p.expires) : 'Never'],
+      ['Why', p.reason], ['Check', p.check]])));
+  const [primary, ...subs] = s.parts;
+  const list = (l) => (l.length ? l.join(', ') : 'none listed');
+  const body = h('div.stack', null,
+    h('p.who', null, main),
+    s.problems.map((p) => note(s.status === 'VALID' ? 'warn' : 'bad', null, p)),
+    fingerprint(s.fingerprint), mark,
+    h('h2', null, 'Parts'),
+    h('ul.tree', null, h('li', null, part(primary, 0).firstElementChild,
+      h('ul.tree', null,
+        s.names.map((n) => h('li', null, h('div.part', null,
+          h('div.row', null, h('strong', null, 'Name'), h('span.who', null, n.text), n.main && badge('', 'main'), n.status !== 'VALID' && badge('bad', lower(n.status))),
+          n.certifications.map((c) => h('p.hint', null, `Certified by ${c.name} (${c.by.slice(0, 16)}) on ${day(c.made)}${c.exportable ? '' : ', private'}`))))),
+        subs.map((p) => part(p, 1))))),
+    h('h2', null, 'What the key accepts'),
+    facts([['Ciphers', list(s.ciphers)], ['Modes', list(s.modes) + (s.seipdV2 ? '' : ' (no support for the newer message format)')], ['Hashes', list(s.hashes)],
+      ['A message gets', s.encryption || 'Nobody can encrypt to this key']]),
+    s.notes.map((n) => h('p.hint', null, n)));
+  if (!choice) return dialog('Key structure', body, 'Close', null, 'main', '.wide');
+  return dialog('Key structure', body, choice[0], choice[1], 'main', '.wide');
+}
+
+async function structurePage(k) {
+  await structureDialog(await engine.call('inspectKey', { fpr: k.fingerprint }));
+  render();
+}
+
+// ---- names, subkeys, certifications ----------------------------------------------------------------------
+
+/** Lists parts of a key with a button for each thing to do; comes back after every change. */
+async function manage(title, k, hint, items) {
+  for (;;) {
+    const s = await engine.call('inspectKey', { fpr: k.fingerprint });
+    let next = null;
+    const { rows, extra } = items(s, byId(k.fingerprint));
+    const act = (label, job) => button(label, (e) => { next = job; e.target.closest('dialog').close(); });
+    const line = ([text, sub, ...actions]) => h('li', null, h('span.who', null, text, h('small', null, sub)), h('span.row', null, actions.filter(Boolean).map(([l, j]) => act(l, j))));
+    await dialog(title, [h('p.hint', null, hint), h('ul.files', null, rows.map(line)), h('div.row', null, extra.map(([l, j]) => act(l, j)))], 'Close', null, 'main', '.wide');
+    if (!next) return;
+    await next();
+  }
+}
+
+function namesDialog(k) {
+  return manage('Names', k, 'Send your public key to your contacts again after a change.', (s, now) => ({
+    rows: s.names.map((n) => [n.text, [n.main && 'main', n.status !== 'VALID' && lower(n.status)].filter(Boolean).join(', '),
+      n.status === 'VALID' && !n.main && ['Make main', () => change('Make this the main name', now, h('p', null, n.text), 'Change', 'addName', () => ({ name: n.text, main: true }))],
+      n.status === 'VALID' && ['Revoke', () => change('Revoke this name', now, note('warn', n.text, 'Others will see that this name no longer belongs to your key.'), 'Revoke', 'revokeName', () => ({ name: n.text }), 'danger')]]),
+    extra: [['Add a name', () => {
+      const name = h('input', { type: 'text', required: true });
+      const mail = h('input', { type: 'text', inputMode: 'email' });
+      const main = check('Make it the main name', {});
+      return change('Add a name', now, h('div.stack', null, field('Name', name), field('Email (optional)', mail), main.el), 'Add', 'addName',
+        () => ({ name: name.value.trim().replace(/[<>]/g, '') + (mail.value.trim() ? ` <${mail.value.trim().replace(/[<>]/g, '')}>` : ''), main: main.input.checked }));
+    }]],
+  }));
+}
+
+function subkeysDialog(k) {
+  const add = (now, old) => {
+    const kind = h('select', null, PARTS.filter(([id]) => now.version === 6 || V4_PARTS.includes(id))
+      .map(([id, label, signs]) => h('option', { value: id }, `${label} (${signs ? 'signs' : 'encrypts'})`)));
+    const e = expiryInput();
+    return change(old ? 'Replace a subkey' : 'Add a subkey', now, h('div.stack', null,
+      old && h('p', null, `The new subkey takes the place of ${old.algorithm}, ${pretty(old.fingerprint.slice(0, 16))}. The old one is revoked but still opens old messages.`),
+      field('Type', kind), e.el), old ? 'Replace' : 'Add', 'addSubkey', () => ({ kind: kind.value, expires: e.get(), replaces: old?.fingerprint }));
+  };
+  return manage('Subkeys', k, 'Subkeys do the daily work of signing and encrypting. Send your public key to your contacts again after a change.', (s, now) => ({
+    rows: s.parts.slice(1).map((p) => [`${p.algorithm} (${[p.signs && 'signs', p.encrypts && 'encrypts'].filter(Boolean).join(', ') || 'no purpose'})`,
+      `${pretty(p.fingerprint.slice(0, 16))} · ${lower(p.status)}${p.expires ? ` · expires ${day(p.expires)}` : ''}`,
+      p.status === 'VALID' && ['Replace', () => add(now, p)],
+      ['VALID', 'EXPIRED'].includes(p.status) && ['Change expiry', () => { const e = expiryInput(p.expires); return change('Change expiry', now, e.el, 'Change', 'setSubkeyExpiry', () => ({ sub: p.fingerprint, expires: e.get() })); }],
+      p.status !== 'REVOKED' && p.status !== 'INVALID' && ['Revoke', () => revokeForm('Revoke this subkey', now, 'Nobody will use this subkey for new messages. It still opens old ones.', 'revokeSubkey', { sub: p.fingerprint })]]),
+    extra: [['Add a subkey', () => add(now)]],
+  }));
+}
+
+async function certificateDialog(k) {
+  const pass = passInput();
+  const text = await dialog('Revocation certificate', [
+    h('p', null, 'With this file you can withdraw your key even if you lose it or forget the passphrase: import the file, then send the revoked key to your contacts.'),
+    note('warn', 'Keep it apart from the key', 'Anyone who gets it can withdraw your key.'), k.passphraseProtected && field('Passphrase', pass)].filter(Boolean),
+  'Save', () => engine.call('revocationCertificate', { fpr: k.fingerprint, pass: pass.value }));
+  if (text) download(utf8(text), fileFor(k, 'REVOCATION'));
+}
+
+/** Keys of your own that can vouch for others. */
+const certifier = (k) => k.secret && k.status === 'VALID';
+
+async function certifyDialog(k) {
+  const mine = state.keys.filter(certifier);
+  const signer = h('select', null, mine.map((m) => h('option', { value: m.fingerprint }, `${nameOf(m)} (${m.fingerprint.slice(0, 8)})`)));
+  const pass = passInput();
+  const passField = field('Passphrase', pass);
+  signer.addEventListener('change', () => { passField.hidden = !byId(signer.value).passphraseProtected; });
+  signer.dispatchEvent(new Event('change'));
+  const name = h('select', null, h('option', { value: '' }, 'All names'), k.userIds.map((u) => h('option', null, u)));
+  const open = check('Others may see it', {}, 'Otherwise the statement stays on this device and is not part of the exported key.');
+  const undo = check('Withdraw my earlier statement instead', { onchange: () => { name.disabled = open.input.disabled = undo.input.checked; } });
+  const ok = await dialog('Certify this key', h('div.stack', null, h('p', null, 'You state with your key that this key belongs to the person it names. Compare the whole fingerprint first:'),
+    fingerprint(k.fingerprint), field('Name', name), field('Certify as', signer), passField, open.el, undo.el), 'Certify', () => {
+    const args = { fpr: k.fingerprint, signer: signer.value, pass: pass.value };
+    return undo.input.checked ? engine.call('withdraw', args) : engine.call('certify', { ...args, name: name.value || null, exportable: open.input.checked });
+  });
+  if (!ok) return;
+  await refresh();
+  render();
 }
 
 async function deleteDialog(k) {

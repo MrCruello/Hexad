@@ -30,6 +30,7 @@ import javax.swing.JTextField;
 
 import app.hexad.core.HexadException;
 import app.hexad.core.KeyInfo;
+import app.hexad.core.MessageOptions;
 import app.hexad.core.Safety;
 
 /** Encrypts and optionally signs; as the "Sign" page it only signs. */
@@ -49,12 +50,14 @@ final class WritePage extends JPanel implements MainWindow.Page {
     private final JPanel signerPassField = Ui.field("Passphrase of the signing key", signerPass);
     private final JCheckBox armor = new JCheckBox("Save files as text");
     private final JButton act;
+    private final MoreOptions more;
     private final Set<String> to = new LinkedHashSet<>();
 
     WritePage(MainWindow app, boolean signOnly) {
         super(new BorderLayout(0, 14));
         this.app = app;
         this.signOnly = signOnly;
+        more = new MoreOptions(signOnly);
         String verb = signOnly ? "Sign" : "Encrypt";
         source = new Source("Text to " + verb.toLowerCase(Locale.ROOT), true, () -> { });
         act = Ui.mainButton(verb, this::act);
@@ -142,6 +145,7 @@ final class WritePage extends JPanel implements MainWindow.Page {
         } else {
             side.put(armor).put(Ui.hint("Larger, but survives being pasted into a message."));
         }
+        if (canSign || !signOnly) side.put(more);
         side.end();
         askSignerPass(); // Filling the list with "Do not sign" first does not count as a selection.
         fillPeople();
@@ -151,6 +155,7 @@ final class WritePage extends JPanel implements MainWindow.Page {
     private void askSignerPass() {
         KeyInfo k = (KeyInfo) signer.getSelectedItem();
         signerPassField.setVisible(k != null && k.passphraseProtected());
+        more.signers(app.ring.list().stream().filter(KeyInfo::canSign).toList(), k);
         Ui.refresh(side);
     }
 
@@ -172,10 +177,25 @@ final class WritePage extends JPanel implements MainWindow.Page {
             JTextArea t = Ui.hint(k.shortId() + (k.postQuantumEncryption() ? ", post-quantum" : ", classical")
                 + (k.verified() ? "" : ", fingerprint not verified"));
             t.setBorder(javax.swing.BorderFactory.createEmptyBorder(0, 24, 0, 0));
-            p.add(t, BorderLayout.SOUTH);
+            JButton b = Ui.button("Structure…", () -> structure(k.fingerprint()));
+            b.getAccessibleContext().setAccessibleName("Structure of " + k.name());
+            b.putClientProperty("JComponent.sizeVariant", "small");
+            JPanel below = new JPanel(new BorderLayout(8, 0));
+            below.setOpaque(false);
+            below.add(t);
+            below.add(b, BorderLayout.EAST);
+            p.add(below, BorderLayout.SOUTH);
             people.put(p);
         }
         Ui.refresh(side);
+    }
+
+    /** On top of the page, so nothing written here is lost. */
+    private void structure(String f) {
+        new KeyDialogs(this, app.ring).structure(f, to.contains(f) ? "Remove as recipient" : "Add as recipient",
+            () -> { if (!to.remove(f)) to.add(f); });
+        fillPeople();
+        judge();
     }
 
     private void judge() {
@@ -203,15 +223,21 @@ final class WritePage extends JPanel implements MainWindow.Page {
 
     private void act() {
         KeyInfo k = (KeyInfo) signer.getSelectedItem();
-        String who = k == null ? null : k.fingerprint();
         char[] pass = k != null && k.passphraseProtected() ? signerPass.getPassword() : null;
         char[] word = signOnly ? null : password.getPassword();
         List<String> rec = List.copyOf(to);
-        if (!signOnly && rec.isEmpty() && word.length == 0) {
+        MessageOptions options;
+        try {
+            options = more.options(rec, word, k, pass);
+        } catch (HexadException e) {
+            say(Ui.note(Ui.Tone.BAD, e.getMessage(), null));
+            return;
+        }
+        if (!signOnly && rec.isEmpty() && options.passwords.isEmpty()) {
             say(Ui.note(Ui.Tone.BAD, "Choose a recipient or enter a password.", null));
             return;
         }
-        String doing = signOnly ? "Signing…" : who == null ? "Encrypting…" : "Signing and encrypting…";
+        String doing = signOnly ? "Signing…" : k == null ? "Encrypting…" : "Signing and encrypting…";
         if (!source.isFiles()) {
             String s = source.text.getText();
             if (s.isEmpty()) {
@@ -219,10 +245,9 @@ final class WritePage extends JPanel implements MainWindow.Page {
                 return;
             }
             Ui.run(act, out, doing, () -> {
-                if (signOnly) return app.engine.signCleartext(s, who, pass);
+                if (signOnly) return app.engine.signCleartext(s, options);
                 ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                app.engine.encrypt(new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8)), bo, rec, word, who,
-                    pass, null, true);
+                app.engine.encrypt(new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8)), bo, options);
                 return bo.toString(StandardCharsets.US_ASCII);
             }, r -> {
                 JTextArea a = Ui.code(9);
@@ -244,26 +269,27 @@ final class WritePage extends JPanel implements MainWindow.Page {
             say(Ui.note(Ui.Tone.BAD, "Choose at least one file.", null));
             return;
         }
-        boolean asText = armor.isSelected();
+        options.armor = armor.isSelected() && !signOnly;
+        boolean text = more.text();
         Ui.run(act, out, doing, () -> {
             List<String> made = new ArrayList<>();
-            for (File f : files) made.add(one(f, rec, word, who, pass, asText).getPath());
+            for (File f : files) made.add(one(f, options, text).getPath());
             return made;
         }, made -> out.put(Ui.note(Ui.Tone.GOOD, signOnly ? "Signed. Send each .sig file together with its original."
             : made.size() == 1 ? "Encrypted" : "Encrypted " + made.size() + " files", String.join("\n", made))));
     }
 
     /** Writes next to the original, never over an existing file, and leaves nothing behind on failure. */
-    private File one(File f, List<String> rec, char[] word, String who, char[] pass, boolean asText)
-        throws IOException, HexadException {
-        File target = Ui.free(f.getParentFile(), f.getName() + (signOnly ? ".sig" : asText ? ".asc" : ".pgp"));
+    private File one(File f, MessageOptions o, boolean text) throws IOException, HexadException {
+        File target = Ui.free(f.getParentFile(), f.getName() + (signOnly ? ".sig" : o.armor ? ".asc" : ".pgp"));
         boolean ok = false;
         try (InputStream in = new BufferedInputStream(new FileInputStream(f))) {
             if (signOnly) {
-                Files.write(target.toPath(), app.engine.signDetached(in, who, pass, false));
+                Files.write(target.toPath(), app.engine.signDetached(in, text, o));
             } else {
-                try (OutputStream o = Files.newOutputStream(target.toPath())) {
-                    app.engine.encrypt(in, o, rec, word, who, pass, f.getName(), asText);
+                try (OutputStream to = Files.newOutputStream(target.toPath())) {
+                    o.fileName = f.getName();
+                    app.engine.encrypt(in, to, o);
                 }
             }
             ok = true;

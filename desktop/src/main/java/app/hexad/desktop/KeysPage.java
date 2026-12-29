@@ -38,6 +38,7 @@ import javax.swing.UIManager;
 import app.hexad.core.HexadException;
 import app.hexad.core.KeyInfo;
 import app.hexad.core.KeyProfile;
+import app.hexad.core.KeyStructure;
 
 /** The keyring: a list, and everything about the selected key. */
 final class KeysPage extends JPanel implements MainWindow.Page {
@@ -46,10 +47,12 @@ final class KeysPage extends JPanel implements MainWindow.Page {
     private final DefaultListModel<KeyInfo> model = new DefaultListModel<>();
     private final JList<KeyInfo> list = new JList<>(model);
     private final Ui.Column detail = new Ui.Column();
+    private final transient KeyDialogs dialogs;
 
     KeysPage(MainWindow app) {
         super(new BorderLayout(0, 14));
         this.app = app;
+        dialogs = new KeyDialogs(this, app.ring);
         JPanel head = new JPanel(new BorderLayout());
         head.setOpaque(false);
         head.add(Ui.title("Keys"));
@@ -135,19 +138,33 @@ final class KeysPage extends JPanel implements MainWindow.Page {
         detail.put(facts(k));
         detail.put(Ui.row(Ui.button("Copy public key", () -> attempt(() -> Ui.copy(app.ring.exportPublic(k.fingerprint())))),
             Ui.button("Save public key…", () -> attempt(() -> save(app.ring.exportPublic(k.fingerprint()), file(k, "public")))),
-            k.secret() ? Ui.button("Save secret key…", () -> exportSecret(k)) : null));
+            k.secret() ? Ui.button("Save secret key…", () -> exportSecret(k)) : null,
+            Ui.button("Structure…", () -> {
+                dialogs.structure(k.fingerprint(), null, null);
+                reload(k.fingerprint());
+            })));
         if (k.secret()) {
             boolean live = k.status() != KeyInfo.Status.REVOKED;
             detail.put(Ui.row(Ui.button("Change passphrase…", () -> passphrase(k)),
-                live && k.version() == 6 ? Ui.button("Change expiry…", () -> expiry(k)) : null,
+                live ? Ui.button("Change expiry…", () -> expiry(k)) : null,
+                live ? Ui.button("Names…", () -> { dialogs.names(k); reload(k.fingerprint()); }) : null,
+                live ? Ui.button("Subkeys…", () -> { dialogs.subkeys(k); reload(k.fingerprint()); }) : null,
+                live ? Ui.button("Revocation certificate…", () -> certificate(k)) : null,
                 live ? Ui.button("Revoke…", () -> revoke(k)) : null));
         }
-        detail.put(Ui.row(Ui.button("Delete…", () -> delete(k))));
+        detail.put(Ui.row(!k.secret() && k.status() == KeyInfo.Status.VALID && !dialogs.certifiers().isEmpty()
+            ? Ui.button("Certify…", () -> { if (dialogs.certify(k)) reload(k.fingerprint()); }) : null,
+            Ui.button("Delete…", () -> delete(k))));
         detail.end();
         Ui.refresh(detail);
     }
 
-    private static JPanel fingerprint(String f) {
+    private void certificate(KeyInfo k) {
+        String text = dialogs.certificate(k);
+        if (text != null) attempt(() -> save(text, file(k, "REVOCATION")));
+    }
+
+    static JPanel fingerprint(String f) {
         int n = (f.length() + 3) / 4;
         JPanel p = new JPanel(new GridLayout(0, n == 16 ? 8 : 5, 1, 1));
         p.setBackground(UIManager.getColor("Component.borderColor"));
@@ -184,10 +201,16 @@ final class KeysPage extends JPanel implements MainWindow.Page {
         for (String u : k.userIds().subList(Math.min(1, k.userIds().size()), k.userIds().size())) {
             rows.add(new String[] {"Also known as", u});
         }
+        return table(rows);
+    }
+
+    /** Names on the left, wrapping values on the right. */
+    static JComponent table(List<String[]> rows) {
         JPanel p = new JPanel(new java.awt.GridBagLayout());
         p.setOpaque(false);
         java.awt.GridBagConstraints g = new java.awt.GridBagConstraints();
-        g.anchor = java.awt.GridBagConstraints.LINE_START;
+        g.anchor = java.awt.GridBagConstraints.FIRST_LINE_START;
+        g.fill = java.awt.GridBagConstraints.HORIZONTAL;
         for (String[] r : rows) {
             JLabel a = Ui.label(r[0]);
             a.setForeground(UIManager.getColor("Label.disabledForeground"));
@@ -197,7 +220,9 @@ final class KeysPage extends JPanel implements MainWindow.Page {
             p.add(a, g);
             g.gridx = 1;
             g.weightx = 1;
-            p.add(Ui.label(r[1]), g);
+            JTextArea v = Ui.text(r[1]);
+            v.setColumns(1); // The layout gives it the room that is left; asking for more would squeeze the names.
+            p.add(v, g);
         }
         return p;
     }
@@ -240,7 +265,7 @@ final class KeysPage extends JPanel implements MainWindow.Page {
         attempt(() -> save(app.ring.backup(), "hexad-backup-" + LocalDate.now() + ".asc"));
     }
 
-    private static Date date(JTextField f) throws HexadException {
+    static Date date(JTextField f) throws HexadException {
         String s = f.getText().trim();
         if (s.isEmpty()) return null;
         try {
@@ -250,7 +275,7 @@ final class KeysPage extends JPanel implements MainWindow.Page {
         }
     }
 
-    private static JTextField dateField(Date d) {
+    static JTextField dateField(Date d) {
         JTextField f = new JTextField(d == null ? "" : d.toInstant().atZone(ZoneId.systemDefault()).toLocalDate().toString());
         f.putClientProperty("JTextField.placeholderText", "Never, or a date such as " + LocalDate.now().plusYears(2));
         return f;
@@ -260,7 +285,8 @@ final class KeysPage extends JPanel implements MainWindow.Page {
         JTextField name = new JTextField();
         JTextField mail = new JTextField();
         JComboBox<KeyProfile> type = new JComboBox<>(KeyProfile.values());
-        JTextArea about = Ui.hint(KeyProfile.MLDSA65.description);
+        type.setSelectedItem(KeyProfile.DEFAULT);
+        JTextArea about = Ui.hint(KeyProfile.DEFAULT.description);
         about.setRows(2);
         type.addActionListener(e -> about.setText(((KeyProfile) type.getSelectedItem()).description));
         Ui.NewPassphrase pass = new Ui.NewPassphrase("Passphrase");
@@ -268,10 +294,7 @@ final class KeysPage extends JPanel implements MainWindow.Page {
         String[] made = new String[1];
         if (Ui.dialog(this, "New key", new Ui.Column().put(Ui.field("Name", name)).put(Ui.field("Email (optional)", mail))
             .put(Ui.field("Type", type)).put(about).put(pass).put(Ui.field("Expiry date (optional)", until)), "Create key", () -> {
-                String n = name.getText().trim().replaceAll("[<>]", "");
-                String m = mail.getText().trim().replaceAll("[<>]", "");
-                if (n.isEmpty()) throw Ui.invalid("Enter a name for the key.");
-                made[0] = app.ring.generate((KeyProfile) type.getSelectedItem(), m.isEmpty() ? n : n + " <" + m + ">",
+                made[0] = app.ring.generate((KeyProfile) type.getSelectedItem(), KeyDialogs.userId(name, mail),
                     pass.get(), date(until)).fingerprint();
             })) reload(made[0]);
     }
@@ -280,20 +303,28 @@ final class KeysPage extends JPanel implements MainWindow.Page {
         Source s = new Source("Key text", true, () -> { });
         s.setPreferredSize(new Dimension(520, 280));
         List<KeyInfo> got = new ArrayList<>();
-        if (Ui.dialog(this, "Import keys", new Ui.Column()
-            .put(Ui.hint("Public keys, secret keys and Hexad backups all work.")).put(s, 1), "Import", () -> {
-                got.clear();
-                if (s.isFiles() ? s.files().isEmpty() : s.text.getText().isBlank()) {
-                    throw Ui.invalid("Paste a key or choose a file.");
-                }
-                if (!s.isFiles()) {
-                    got.addAll(app.ring.importKeys(new ByteArrayInputStream(s.text.getText().getBytes(StandardCharsets.UTF_8))));
-                } else {
-                    for (File f : s.files()) {
-                        try (InputStream in = new FileInputStream(f)) { got.addAll(app.ring.importKeys(in)); }
-                    }
-                }
-            })) reload(got.get(0).fingerprint());
+        Ui.Column body = new Ui.Column()
+            .put(Ui.hint("Public keys, secret keys, revocation certificates and Hexad backups all work.")).put(s, 1);
+        body.put(Ui.row(Ui.button("Check the structure first…", () -> attempt(() -> each(s, in -> {
+            for (KeyStructure x : app.ring.inspect(in)) new KeyDialogs(body, app.ring).outside(x);
+        })))));
+        if (Ui.dialog(this, "Import keys", body, "Import", () -> {
+            got.clear();
+            each(s, in -> got.addAll(app.ring.importKeys(in)));
+        })) reload(got.get(0).fingerprint());
+    }
+
+    private interface Reader { void read(InputStream in) throws Exception; }
+
+    private static void each(Source s, Reader r) throws Exception {
+        if (s.isFiles() ? s.files().isEmpty() : s.text.getText().isBlank()) throw Ui.invalid("Paste a key or choose a file.");
+        if (!s.isFiles()) {
+            r.read(new ByteArrayInputStream(s.text.getText().getBytes(StandardCharsets.UTF_8)));
+            return;
+        }
+        for (File f : s.files()) {
+            try (InputStream in = new FileInputStream(f)) { r.read(in); }
+        }
     }
 
     private static Ui.Column withPass(KeyInfo k, String label, JPasswordField pass) {
@@ -317,9 +348,13 @@ final class KeysPage extends JPanel implements MainWindow.Page {
             () -> app.ring.setExpiry(k.fingerprint(), pass.getPassword(), date(until)))) reload(k.fingerprint());
     }
 
+    static JComboBox<String> reasons() {
+        return new JComboBox<>(new String[] {"I no longer use it", "Someone else may have the secret key"});
+    }
+
     private void revoke(KeyInfo k) {
         JPasswordField pass = Ui.secret();
-        JComboBox<String> why = new JComboBox<>(new String[] {"I no longer use it", "Someone else may have the secret key"});
+        JComboBox<String> why = reasons();
         JTextField note = new JTextField();
         Ui.Column c = new Ui.Column().put(Ui.note(Ui.Tone.WARN, "This cannot be undone", "Nobody will be able to encrypt "
             + "to this key. You can still open old messages. Send the revoked public key to your contacts afterwards."));

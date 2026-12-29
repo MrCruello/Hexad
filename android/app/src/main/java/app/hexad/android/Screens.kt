@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import app.hexad.core.HexadException
 import app.hexad.core.KeyInfo
 import app.hexad.core.KeyProfile
+import app.hexad.core.KeyStructure
 import app.hexad.core.MessageInfo
 import app.hexad.core.SignatureResult
 import kotlinx.coroutines.launch
@@ -162,7 +164,7 @@ private fun SignerChoice(model: Model, w: Work, optional: Boolean) {
 }
 
 @Composable
-private fun Choice(label: String, hint: String?, on: Boolean, pick: () -> Unit) {
+fun Choice(label: String, hint: String?, on: Boolean, pick: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(on, role = Role.RadioButton, onClick = pick),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         RadioButton(on, null)
@@ -181,6 +183,7 @@ fun EncryptPage(model: Model) = Sheet("Encrypt", Page.ENCRYPT) {
         OutlinedButton({ model.page = Page.KEYS }) { Text("Go to keys") }
     }
     var filter by remember { mutableStateOf("") }
+    var look by remember { mutableStateOf<String?>(null) }
     if (usable.size > 6) OutlinedTextField(filter, { filter = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Find a key") })
     Column {
         usable.forEach { k ->
@@ -193,9 +196,18 @@ fun EncryptPage(model: Model) = Sheet("Encrypt", Page.ENCRYPT) {
                         if (it) model.recipients.add(k.fingerprint()) else model.recipients.remove(k.fingerprint())
                     }
                 }
-                Hex(if (k.postQuantumEncryption()) 2 else 0)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Hex(if (k.postQuantumEncryption()) 2 else 0)
+                    TextButton({ look = k.fingerprint() }, Modifier.semantics { contentDescription = "Structure of ${k.name()}" }) { Text("Structure") }
+                }
             }
         }
+    }
+    look?.let { f ->
+        val on = f in model.recipients
+        StructureDialog(model, f, { look = null }, (if (on) "Remove as recipient" else "Add as recipient") to {
+            if (on) model.recipients.remove(f) else model.recipients.add(f)
+        })
     }
     Secret("Password (optional)", model.password) { model.password = it }
     Hint("Also lets anyone with this password open it.")
@@ -211,6 +223,7 @@ fun EncryptPage(model: Model) = Sheet("Encrypt", Page.ENCRYPT) {
     }
     SignerChoice(model, w, true)
     if (w.useFiles) Tick("Save files as text", model.armor, "Larger, but survives being pasted into a message.") { model.armor = it }
+    MoreOptions(model, w, true)
     Button(model::encrypt, Modifier.fillMaxWidth(), enabled = w.busy == null) { Text("Encrypt") }
     Results(model, w)
 }
@@ -221,6 +234,7 @@ fun SignPage(model: Model) = Sheet("Sign", Page.SIGN) {
     Source(model, w, "Text to sign", true)
     SignerChoice(model, w, false)
     Hint("Text stays readable, with the signature underneath. For files you get a separate .sig file. Signing does not hide anything.")
+    if (w.signer != null) MoreOptions(model, w, false)
     Button(model::sign, Modifier.fillMaxWidth(), enabled = w.busy == null) { Text("Sign") }
     Results(model, w)
 }
@@ -326,7 +340,17 @@ private fun state(k: KeyInfo) = when (k.status()) {
 
 private fun bad(text: String): Nothing = throw HexadException(HexadException.Kind.INVALID_INPUT, text)
 
-private fun date(s: String): Date? = if (s.isBlank()) null else try {
+/** What to put into a date field for [d]. */
+fun text(d: Date?): String = d?.toInstant()?.atZone(ZoneId.systemDefault())?.toLocalDate()?.toString() ?: ""
+
+fun userId(name: String, mail: String): String {
+    val n = name.replace(Regex("[<>]"), "").trim()
+    val m = mail.replace(Regex("[<>]"), "").trim()
+    if (n.isEmpty()) bad("Enter a name for the key.")
+    return if (m.isEmpty()) n else "$n <$m>"
+}
+
+fun date(s: String): Date? = if (s.isBlank()) null else try {
     Date.from(LocalDate.parse(s.trim()).plusDays(1).atStartOfDay(ZoneId.systemDefault()).minusSeconds(1).toInstant())
 } catch (_: DateTimeParseException) {
     bad("Write the expiry date as year-month-day, for example ${LocalDate.now().plusYears(2)}.")
@@ -353,7 +377,7 @@ private fun NewPassFields(p: NewPass, label: String) {
 }
 
 @Composable
-private fun ExpiryField(value: String, onChange: (String) -> Unit) =
+fun ExpiryField(value: String, onChange: (String) -> Unit) =
     OutlinedTextField(value, onChange, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Expiry date (optional)") },
         placeholder = { Text("${LocalDate.now().plusYears(2)}") }, supportingText = { Text("Leave empty for no expiry.") })
 
@@ -361,15 +385,12 @@ private fun ExpiryField(value: String, onChange: (String) -> Unit) =
 private fun NewKey(model: Model, close: () -> Unit) {
     var name by remember { mutableStateOf("") }
     var mail by remember { mutableStateOf("") }
-    var type by remember { mutableStateOf(KeyProfile.MLDSA65) }
+    var type by remember { mutableStateOf(KeyProfile.DEFAULT) }
     var all by remember { mutableStateOf(false) }
     var until by remember { mutableStateOf("") }
     val pass = remember { NewPass() }
     Form(model, "New key", "Create key", close, {
-        val n = name.replace(Regex("[<>]"), "").trim()
-        val m = mail.replace(Regex("[<>]"), "").trim()
-        if (n.isEmpty()) bad("Enter a name for the key.")
-        val k = model.ring.generate(type, if (m.isEmpty()) n else "$n <$m>", pass.get(), date(until))
+        val k = model.ring.generate(type, userId(name, mail), pass.get(), date(until))
         model.selected = k.fingerprint()
     }) {
         OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Name") })
@@ -390,6 +411,9 @@ private fun NewKey(model: Model, close: () -> Unit) {
 private fun ImportKeys(model: Model, close: () -> Unit) {
     var text by remember { mutableStateOf("") }
     val files = remember { mutableStateListOf<Picked>() }
+    var seen by remember { mutableStateOf(emptyList<KeyStructure>()) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { l -> files.addAll(l.map { model.picked(it) }) }
     Form(model, "Import keys", "Import", close, {
         if (text.isBlank() && files.isEmpty()) bad("Paste a key or choose a file.")
@@ -398,11 +422,22 @@ private fun ImportKeys(model: Model, close: () -> Unit) {
         files.forEach { f -> model.open(f.uri).use { got.addAll(model.ring.importKeys(it)) } }
         model.message = if (got.size == 1) "Imported ${got[0].name()}." else "Imported ${got.size} keys."
     }) {
-        Hint("Public keys, secret keys and Hexad backups all work.")
+        Hint("Public keys, secret keys, revocation certificates and Hexad backups all work.")
         OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), label = { Text("Key text") }, minLines = 3, maxLines = 6)
         OutlinedButton({ pick.launch(arrayOf("*/*")) }) { Text("Choose files") }
         files.forEach { Text(it.name) }
+        TextButton({ scope.launch {
+            model.attempt {
+                if (text.isBlank() && files.isEmpty()) bad("Paste a key or choose a file.")
+                val got = ArrayList<KeyStructure>()
+                if (text.isNotBlank()) got.addAll(model.ring.inspect(text.toByteArray().inputStream()))
+                files.forEach { f -> model.open(f.uri).use { got.addAll(model.ring.inspect(it)) } }
+                seen = got
+            }.let { problem = it }
+        } }) { Text("Check the structure first") }
+        problem?.let { Note(Tone.BAD, it) }
     }
+    if (seen.isNotEmpty()) OutsideDialog(model, seen) { seen = emptyList() }
 }
 
 @Composable
@@ -462,13 +497,39 @@ fun KeyPage(model: Model, k: KeyInfo) = Sheet(k.name(), k.fingerprint()) {
             }
             OutlinedButton({ dialog = "pass" }) { Text("Change passphrase") }
             if (k.status() != KeyInfo.Status.REVOKED) {
-                if (k.version() == 6) OutlinedButton({ dialog = "expiry" }) { Text("Change expiry") }
+                OutlinedButton({ dialog = "expiry" }) { Text("Change expiry") }
+                OutlinedButton({ dialog = "names" }) { Text("Names") }
+                OutlinedButton({ dialog = "subkeys" }) { Text("Subkeys") }
+                OutlinedButton({ dialog = "certificate" }) { Text("Revocation certificate") }
                 OutlinedButton({ dialog = "revoke" }) { Text("Revoke") }
             }
         }
+        OutlinedButton({ dialog = "structure" }) { Text("Structure") }
+        if (!k.secret() && on && certifiers(model).isNotEmpty()) OutlinedButton({ dialog = "certify" }) { Text("Certify") }
         OutlinedButton({ dialog = "delete" }) { Text("Delete") }
     }
+    var certificate by remember { mutableStateOf<String?>(null) }
+    val saveCertificate = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val t = certificate
+        if (uri != null && t != null) scope.launch { model.message = model.save(t, uri) ?: "Saved." }
+        certificate = null
+    }
+    LaunchedEffect(certificate) { if (certificate != null) saveCertificate.launch("$file-REVOCATION.asc") }
     when (dialog) {
+        "structure" -> StructureDialog(model, k.fingerprint(), { dialog = "" })
+        "names" -> NamesDialog(model, k) { dialog = "" }
+        "subkeys" -> SubkeysDialog(model, k) { dialog = "" }
+        "certify" -> CertifyDialog(model, k) { dialog = "" }
+        "certificate" -> {
+            var pass by remember { mutableStateOf("") }
+            Form(model, "Revocation certificate", "Save", { dialog = "" }, {
+                certificate = model.ring.revocationCertificate(k.fingerprint(), pass.toCharArray())
+            }) {
+                Text("With this file you can withdraw your key even if you lose it or forget the passphrase: import the file, then send the revoked key to your contacts.")
+                Note(Tone.WARN, "Keep it apart from the key", "Anyone who gets it can withdraw your key.")
+                if (k.passphraseProtected()) Secret("Passphrase", pass) { pass = it }
+            }
+        }
         "pass" -> {
             var old by remember { mutableStateOf("") }
             val next = remember { NewPass() }
@@ -481,7 +542,7 @@ fun KeyPage(model: Model, k: KeyInfo) = Sheet(k.name(), k.fingerprint()) {
         }
         "expiry" -> {
             var pass by remember { mutableStateOf("") }
-            var until by remember { mutableStateOf(k.expires()?.toInstant()?.atZone(ZoneId.systemDefault())?.toLocalDate()?.toString() ?: "") }
+            var until by remember { mutableStateOf(text(k.expires())) }
             Form(model, "Change expiry", "Change", { dialog = "" }, {
                 model.ring.setExpiry(k.fingerprint(), pass.toCharArray(), date(until))
             }) {
@@ -511,7 +572,7 @@ fun KeyPage(model: Model, k: KeyInfo) = Sheet(k.name(), k.fingerprint()) {
 }
 
 @Composable
-private fun Fact(a: String, b: String) = Row {
+fun Fact(a: String, b: String) = Row {
     Text(a, Modifier.widthIn(min = 100.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
     Text(b, Modifier.weight(1f))
 }

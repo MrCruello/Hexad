@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -15,6 +16,7 @@ import app.hexad.core.HexadException
 import app.hexad.core.KeyInfo
 import app.hexad.core.Keyring
 import app.hexad.core.MessageInfo
+import app.hexad.core.MessageOptions
 import app.hexad.core.SignatureResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,6 +62,10 @@ class Work {
     var outcome by mutableStateOf<Outcome?>(null)
     var signer by mutableStateOf<String?>(null)
     var signerPass by mutableStateOf("")
+    var more by mutableStateOf(false)
+    /** Further signing keys with what was typed as their passphrase. */
+    val also = mutableStateMapOf<String, String>()
+    var signatureExpires by mutableStateOf("")
 
     fun reset() { error = null; outcome = null }
 }
@@ -82,6 +88,11 @@ class Model(app: Application) : AndroidViewModel(app) {
     val recipients = mutableStateListOf<String>()
     var password by mutableStateOf("")
     var armor by mutableStateOf(false)
+    val morePasswords = mutableStateListOf<String>()
+    var hideRecipients by mutableStateOf(false)
+    var hideSize by mutableStateOf(true)
+    var compress by mutableStateOf(false)
+    var textSignature by mutableStateOf(false)
 
     var info by mutableStateOf<MessageInfo?>(null)
     var original by mutableStateOf<Picked?>(null)
@@ -188,16 +199,27 @@ class Model(app: Application) : AndroidViewModel(app) {
     private fun chars(w: Work): CharArray? =
         if (key(w.signer)?.passphraseProtected() == true) w.signerPass.toCharArray() else null
 
+    private fun options(w: Work): MessageOptions = MessageOptions().apply {
+        val first = w.signer ?: return@apply
+        sign(first, chars(w))
+        w.also.filter { it.key != first }.forEach { (f, p) -> sign(f, if (key(f)?.passphraseProtected() == true) p.toCharArray() else null) }
+        signatureExpires = date(w.signatureExpires)
+    }
+
     fun encrypt() {
         val w = encrypt
         val to = recipients.toList()
-        val word = password.toCharArray()
         val signer = w.signer
-        val pass = chars(w)
         val asText = armor
         val files = w.files.toList()
         w.reset()
-        if (to.isEmpty() && word.isEmpty()) { w.error = "Choose a recipient or enter a password."; return }
+        val opts = try { options(w) } catch (e: HexadException) { w.error = words(e); return }
+        opts.to(*to.toTypedArray()).password(password.toCharArray())
+        morePasswords.forEach { opts.password(it.toCharArray()) }
+        opts.hideRecipients = hideRecipients
+        opts.hideSize = hideSize
+        opts.compress = compress
+        if (to.isEmpty() && opts.passwords.isEmpty()) { w.error = "Choose a recipient or enter a password."; return }
         if (!w.useFiles && w.text.isEmpty()) { w.error = "There is no text to encrypt."; return }
         if (w.useFiles && files.isEmpty()) { w.error = "Choose at least one file."; return }
         val doing = if (signer == null) "Encrypting…" else "Signing and encrypting…"
@@ -205,13 +227,15 @@ class Model(app: Application) : AndroidViewModel(app) {
         run(w, doing) {
             if (!w.useFiles) {
                 val o = ByteArrayOutputStream()
-                engine.encrypt(text.toByteArray().inputStream(), o, to, word, signer, pass, null, true)
+                engine.encrypt(text.toByteArray().inputStream(), o, opts)
                 Outcome(text = o.toString("US-ASCII"), textName = "message.asc")
             } else {
+                opts.armor = asText
                 Outcome(Tone.GOOD to "Encrypted.", files = files.map { f ->
                     val t = fresh(f.name + if (asText) ".asc" else ".pgp")
+                    opts.fileName = f.name
                     open(f.uri).use { i -> t.outputStream().buffered().use { o ->
-                        engine.encrypt(i, o, to, word, signer, pass, f.name, asText)
+                        engine.encrypt(i, o, opts)
                     } }
                     t
                 })
@@ -222,17 +246,19 @@ class Model(app: Application) : AndroidViewModel(app) {
     fun sign() {
         val w = sign
         w.reset()
-        val signer = w.signer ?: run { w.error = "Choose the key to sign with."; return }
-        val pass = chars(w)
+        if (w.signer == null) { w.error = "Choose the key to sign with."; return }
+        val opts = try { options(w) } catch (e: HexadException) { w.error = words(e); return }
+        val asText = textSignature
         val files = w.files.toList()
         val text = w.text
         if (!w.useFiles && text.isEmpty()) { w.error = "There is no text to sign."; return }
         if (w.useFiles && files.isEmpty()) { w.error = "Choose at least one file."; return }
+        opts.armor = false
         run(w, "Signing…") {
-            if (!w.useFiles) Outcome(text = engine.signCleartext(text, signer, pass), textName = "signed.txt.asc")
+            if (!w.useFiles) Outcome(text = engine.signCleartext(text, opts), textName = "signed.txt.asc")
             else Outcome(Tone.GOOD to "Signed. Send each .sig file together with its original.", files = files.map { f ->
                 fresh(f.name + ".sig").also { t ->
-                    t.writeBytes(open(f.uri).use { engine.signDetached(it, signer, pass, false) })
+                    t.writeBytes(open(f.uri).use { engine.signDetached(it, asText, opts) })
                 }
             })
         }
