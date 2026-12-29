@@ -45,6 +45,16 @@ fn bad<T>(why: &str) -> Res<T> {
     fail(Kind::Damaged, format!("The signed text could not be read: {why}."))
 }
 
+/// Anything else after "Hash:" could pass for signed text (RFC 9580, section 6.2.2.3).
+fn hash_header(line: &str) -> bool {
+    line.strip_prefix("Hash:").is_some_and(|v| {
+        v.split(',').all(|h| {
+            let h = h.trim_matches(' ');
+            !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    })
+}
+
 pub fn parse(message: &str) -> Res<Cleartext> {
     let message = message.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines = message.split('\n');
@@ -56,7 +66,7 @@ pub fn parse(message: &str) -> Res<Cleartext> {
         if trim_end(l).is_empty() {
             break;
         }
-        if !l.starts_with("Hash: ") {
+        if !hash_header(trim_end(l)) {
             return bad("unexpected header in the signed text");
         }
     }

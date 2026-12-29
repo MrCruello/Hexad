@@ -1,6 +1,9 @@
 //! Encrypting, decrypting, signing and verifying. Mirrors `core/.../Engine.java`.
 
-use std::io::{Cursor, Read};
+use std::{
+    borrow::Cow,
+    io::{Cursor, Read},
+};
 
 use pgp::{
     composed::{
@@ -22,6 +25,7 @@ use crate::{
     cleartext,
     error::{Fail, Kind, Res, damaged, fail},
     keys::{self, Key, KeyInfo, Keyring, armor, hash, hex},
+    packets,
     policy::{self, Part, SigStatus},
 };
 
@@ -58,6 +62,8 @@ pub struct DecryptResult {
     pub decrypted_with: Option<String>,
     pub file_name: Option<String>,
     pub signatures: Vec<SignatureResult>,
+    /// Sentences to show as they are.
+    pub warnings: Vec<String>,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -95,14 +101,15 @@ fn locate(data: &[u8]) -> Res<(&[u8], bool)> {
     }
 }
 
+/// `data` is binary.
 fn parse(data: &[u8]) -> Res<Message<'_>> {
+    Message::from_bytes(packets::message(data)?).map_err(broken)
+}
+
+/// The packets of a message or signature, whether it came armored or not.
+fn binary(data: &[u8]) -> Res<Cow<'_, [u8]>> {
     let (block, armored) = locate(data)?;
-    if armored {
-        Message::from_armor(Cursor::new(block)).map(|(m, _)| m)
-    } else {
-        Message::from_bytes(Cursor::new(block))
-    }
-    .map_err(broken)
+    Ok(if armored { packets::dearmor(block)?.into() } else { block.into() })
 }
 
 fn broken(e: impl std::fmt::Display) -> Fail {
@@ -360,12 +367,8 @@ impl Keyring {
                 _ => {}
             }
         }
-        let msg = if armored {
-            Message::from_armor(Cursor::new(block)).map(|(m, _)| m)
-        } else {
-            Message::from_bytes(Cursor::new(block))
-        }
-        .map_err(not)?;
+        let data = binary(data)?;
+        let msg = Message::from_bytes(packets::message(&data)?).map_err(not)?;
         let Message::Encrypted { esk, .. } = &msg else {
             return Ok(MessageInfo::simple("SIGNED"));
         };
@@ -413,7 +416,8 @@ impl Keyring {
 
     /// Decrypts and/or verifies. Nothing is returned unless the whole message was authenticated.
     pub fn decrypt(&self, data: &[u8], key_pass: &str, password: &str) -> Res<(Vec<u8>, DecryptResult)> {
-        let mut msg = parse(data)?;
+        let data = binary(data)?;
+        let mut msg = parse(&data)?;
         let mut w = Walk { out: DecryptResult::default(), from_password: false };
         for _ in 0..MAX_DEPTH {
             msg = match msg {
@@ -480,6 +484,7 @@ impl Keyring {
         let mut any_pw = false;
         let mut problem: Option<Fail> = None;
         let mut session = None;
+        let mut opener = None;
         for e in esk {
             let Esk::PublicKeyEncryptedSessionKey(p) = e else {
                 any_pw = true;
@@ -494,6 +499,7 @@ impl Keyring {
                 match private.open(key_pass, p) {
                     Ok(s) => {
                         w.out.decrypted_with = Some(k.fingerprint());
+                        opener = Some(k);
                         session = Some(s);
                         break;
                     }
@@ -545,6 +551,18 @@ impl Keyring {
             // GnuPG's own packet (type 20) is authenticated too, although RFC 9580 does not define it.
             ProtectedDataConfig::GnupgAead(c) => format!("{} with AEAD (GnuPG OCB)", cipher_name(c.sym_alg)),
         });
+        let used = match &config {
+            ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V2 { sym_alg, aead, .. }) => Some((*sym_alg, Some(*aead))),
+            _ => session.sym_algorithm().map(|a| (a, None)),
+        };
+        if let (Some(k), Some((cipher, mode))) = (opener, used) {
+            if !lists(k, cipher, mode) {
+                w.out.warnings.push(format!(
+                    "The sender used {} in a way your key does not say it accepts.",
+                    cipher_name(cipher)
+                ));
+            }
+        }
         let ring = TheRing {
             session_keys: vec![session],
             decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
@@ -569,13 +587,9 @@ impl Keyring {
 
     fn verify_over(&self, data: &[u8], signature: &[u8], text_only: bool) -> Res<Vec<SignatureResult>> {
         let bad = |e: pgp::errors::Error| damaged("The signature could not be read", e);
-        let (block, armored) = locate(signature)?;
-        let sigs: Vec<DetachedSignature> = if armored {
-            DetachedSignature::from_armor_many(Cursor::new(block)).map_err(bad)?.0.collect::<Result<_, _>>()
-        } else {
-            DetachedSignature::from_bytes_many(Cursor::new(block)).map_err(bad)?.collect::<Result<_, _>>()
-        }
-        .map_err(bad)?;
+        let raw = packets::small(&binary(signature)?)?;
+        let sigs: Vec<DetachedSignature> =
+            DetachedSignature::from_bytes_many(Cursor::new(raw)).map_err(bad)?.collect::<Result<_, _>>().map_err(bad)?;
         if sigs.is_empty() {
             return fail(Kind::Damaged, "The signature could not be read (no signature found).");
         }
@@ -686,6 +700,22 @@ fn cipher_name(a: SymmetricKeyAlgorithm) -> String {
         SymmetricKeyAlgorithm::Camellia256 => "Camellia-256".into(),
         SymmetricKeyAlgorithm::Twofish => "Twofish".into(),
         other => format!("cipher {}", u8::from(other)),
+    }
+}
+
+/// Whether a key says it accepts the encryption a message uses (RFC 9580, section 12.2; RFC 9980, section 7.1).
+fn lists(k: &Key, cipher: SymmetricKeyAlgorithm, mode: Option<AeadAlgorithm>) -> bool {
+    let c = &k.public;
+    let pq = std::iter::once(c.primary_key.algorithm())
+        .chain(c.public_subkeys.iter().map(|s| s.key.algorithm()))
+        .any(|a| policy::is_pq_kem(a) || policy::is_pq_sig(a));
+    let implicit = cipher == SymmetricKeyAlgorithm::AES128 || pq && cipher == SymmetricKeyAlgorithm::AES256;
+    let sig = policy::primary_self_sig(c, policy::now());
+    match mode {
+        Some(m) => {
+            implicit && m == AeadAlgorithm::Ocb || sig.is_some_and(|s| s.preferred_aead_algs().contains(&(cipher, m)))
+        }
+        None => implicit || sig.is_some_and(|s| s.preferred_symmetric_algs().contains(&cipher)),
     }
 }
 

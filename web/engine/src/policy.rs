@@ -4,9 +4,9 @@
 
 use pgp::{
     composed::{SignedPublicKey, SignedPublicSubKey},
-    crypto::{hash::HashAlgorithm, public_key::PublicKeyAlgorithm as Pk},
+    crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm, public_key::PublicKeyAlgorithm as Pk},
     packet::{RevocationCode, Signature, SignatureType, SignatureVersion, SubpacketData},
-    types::{KeyDetails, KeyVersion, PublicParams, Tag, Timestamp},
+    types::{EcdhPublicParams, KeyDetails, KeyVersion, PublicParams, Tag, Timestamp},
 };
 
 pub const CLOCK_SKEW: u64 = 5 * 60;
@@ -65,15 +65,31 @@ fn can_sign_algorithm(a: Pk) -> bool {
     is_pq_sig(a) || matches!(a, Pk::RSA | Pk::RSASign | Pk::ECDSA | Pk::EdDSALegacy | Pk::Ed25519 | Pk::Ed448)
 }
 
-/// Refuses algorithms and sizes too weak to rely on.
+/// Version 6 ECDH keys must use the hash and cipher their curve calls for (RFC 9580, section 11.5.1).
+fn ecdh_standard(p: &EcdhPublicParams) -> bool {
+    use ECCCurve::*;
+    let (hash, cipher) = match p.curve_params.curve() {
+        P256 | BrainpoolP256r1 => (HashAlgorithm::Sha256, SymmetricKeyAlgorithm::AES128),
+        P384 | BrainpoolP384r1 => (HashAlgorithm::Sha384, SymmetricKeyAlgorithm::AES192),
+        P521 | BrainpoolP512r1 => (HashAlgorithm::Sha512, SymmetricKeyAlgorithm::AES256),
+        _ => return false,
+    };
+    p.hash == hash && p.alg_sym == cipher
+}
+
+/// Refuses algorithms and sizes too weak to rely on, and those that do not go with the key's version
+/// (RFC 9580, section 9.2; RFC 9980, section 4.3).
 pub fn strong_enough(k: &impl KeyDetails) -> bool {
+    let v6 = k.version() == KeyVersion::V6;
     match k.public_params() {
         PublicParams::RSA(p) => {
-            use pgp::ser::Serialize;
-            // Two MPIs: modulus (2-byte length) and exponent (usually 3+2 bytes).
-            p.write_len() >= 2 + 250
+            use rsa::traits::PublicKeyParts;
+            p.key.n().bit_width() >= 2048
         }
         PublicParams::DSA(_) | PublicParams::Elgamal(_) => false,
+        PublicParams::ECDH(p) if v6 => ecdh_standard(p),
+        PublicParams::EdDSALegacy(_) if v6 => false,
+        _ if !v6 && (is_pq_sig(k.algorithm()) || k.algorithm() == Pk::MlKem1024X448) => false,
         _ => can_encrypt_algorithm(k.algorithm()) || can_sign_algorithm(k.algorithm()),
     }
 }
@@ -347,6 +363,9 @@ pub fn judge(sig: &Signature, k: &SignedPublicKey, part: Part) -> (SigStatus, Op
     };
     if !matches!(sig.typ(), Some(SignatureType::Binary | SignatureType::Text)) {
         return (Invalid, Some("It is not a signature over a document."));
+    }
+    if sig.config().is_none_or(|c| algorithm_name(c.pub_alg) != algorithm_name(algorithm)) {
+        return (Invalid, Some("The signature names another algorithm than its key."));
     }
     let v6 = sig.version() == SignatureVersion::V6;
     if v6 != (version == KeyVersion::V6) || (is_pq_sig(algorithm) && !v6) {

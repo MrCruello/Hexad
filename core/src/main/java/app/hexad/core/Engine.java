@@ -32,18 +32,15 @@ import org.bouncycastle.openpgp.PGPEncryptedData;
 import org.bouncycastle.openpgp.PGPEncryptedDataList;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPLiteralData;
-import org.bouncycastle.openpgp.PGPMarker;
 import org.bouncycastle.openpgp.PGPObjectFactory;
 import org.bouncycastle.openpgp.PGPOnePassSignature;
 import org.bouncycastle.openpgp.PGPOnePassSignatureList;
 import org.bouncycastle.openpgp.PGPPBEEncryptedData;
-import org.bouncycastle.openpgp.PGPPadding;
 import org.bouncycastle.openpgp.PGPPublicKeyEncryptedData;
 import org.bouncycastle.openpgp.PGPSessionKey;
 import org.bouncycastle.openpgp.PGPSessionKeyEncryptedData;
 import org.bouncycastle.openpgp.PGPSignature;
 import org.bouncycastle.openpgp.PGPSignatureList;
-import org.bouncycastle.openpgp.PGPUtil;
 import org.bouncycastle.openpgp.api.MessageEncryptionMechanism;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate.OpenPGPComponentKey;
@@ -236,9 +233,8 @@ public final class Engine {
             if (s.contains("-----BEGIN PGP PUBLIC KEY") || s.contains("-----BEGIN PGP PRIVATE KEY")) {
                 return simple(MessageInfo.Type.KEY);
             }
-            PGPObjectFactory f = Pgp.IMPL.pgpObjectFactory(PGPUtil.getDecoderStream(b));
+            PGPObjectFactory f = Pgp.IMPL.pgpObjectFactory(Packets.open(b));
             for (Object o; (o = f.nextObject()) != null; ) {
-                if (o instanceof PGPMarker || o instanceof PGPPadding) continue;
                 if (o instanceof PGPEncryptedDataList) return describe((PGPEncryptedDataList) o);
                 if (o instanceof PGPSignatureList && s.contains("-----BEGIN PGP SIGNATURE")) {
                     return simple(MessageInfo.Type.DETACHED_SIGNATURE);
@@ -308,6 +304,9 @@ public final class Engine {
         String cipher;
         String decryptedWith;
         String fileName;
+        /** Signatures that cannot be checked with the key they name. */
+        final Set<Object> unusable = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        final List<String> warnings = new ArrayList<>();
     }
 
     private record Signer(OpenPGPCertificate cert, OpenPGPComponentKey key) { }
@@ -320,14 +319,14 @@ public final class Engine {
         throws HexadException {
         Walk w = new Walk();
         try {
-            InputStream decoded = PGPUtil.getDecoderStream(new BufferedInputStream(in, BUF));
+            InputStream decoded = Packets.open(new BufferedInputStream(in, BUF));
             walk(Pgp.IMPL.pgpObjectFactory(decoded), out, w, keyPass, password, 0);
             if (!w.sawLiteral) {
                 throw new HexadException(HexadException.Kind.INVALID_INPUT, "There is no message in that data.");
             }
             out.flush();
             return new DecryptResult(w.encrypted, w.postQuantum, w.cipher, w.decryptedWith, w.fileName,
-                List.copyOf(verify(w)));
+                List.copyOf(verify(w)), List.copyOf(w.warnings));
         } catch (HexadException e) {
             throw e;
         } catch (PGPException | IOException | RuntimeException e) {
@@ -361,7 +360,6 @@ public final class Engine {
         if (depth > MAX_DEPTH) throw new PGPException("nested too deeply");
         boolean body = false;
         for (Object o; (o = f.nextObject()) != null; ) {
-            if (o instanceof PGPMarker || o instanceof PGPPadding) continue;
             if (o instanceof PGPSignatureList) {
                 for (PGPSignature s : (PGPSignatureList) o) (body ? w.trailing : w.prefixed).add(s);
                 continue;
@@ -378,13 +376,13 @@ public final class Engine {
                 body = true;
                 w.encrypted = true;
                 InputStream plain = open((PGPEncryptedDataList) o, w, keyPass, password);
-                walk(Pgp.IMPL.pgpObjectFactory(plain), out, w, keyPass, password, depth + 1);
+                walk(Pgp.IMPL.pgpObjectFactory(Packets.of(plain)), out, w, keyPass, password, depth + 1);
                 drain(plain);
                 plain.close();
             } else if (o instanceof PGPCompressedData) {
                 body = true;
                 InputStream d = ((PGPCompressedData) o).getDataStream(maxPlain);
-                walk(Pgp.IMPL.pgpObjectFactory(d), out, w, keyPass, password, depth + 1);
+                walk(Pgp.IMPL.pgpObjectFactory(Packets.of(d)), out, w, keyPass, password, depth + 1);
                 drain(d);
             } else if (o instanceof PGPLiteralData) {
                 body = true;
@@ -402,20 +400,24 @@ public final class Engine {
         for (PGPOnePassSignature s : w.ops) {
             Signer k = find(List.of(s.getKeyIdentifier()));
             w.opsKeys.add(k);
-            if (k != null) s.init(Pgp.IMPL.pgpContentVerifierBuilderProvider(), k.key.getPGPPublicKey());
+            if (k != null && !ready(() -> s.init(Pgp.IMPL.pgpContentVerifierBuilderProvider(), k.key.getPGPPublicKey()))) {
+                w.unusable.add(s);
+            }
         }
         for (PGPSignature s : w.prefixed) {
             Signer k = find(s.getKeyIdentifiers());
             w.prefixedKeys.add(k);
-            if (k != null) s.init(Pgp.IMPL.pgpContentVerifierBuilderProvider(), k.key.getPGPPublicKey());
+            if (k != null && !ready(() -> s.init(Pgp.IMPL.pgpContentVerifierBuilderProvider(), k.key.getPGPPublicKey()))) {
+                w.unusable.add(s);
+            }
         }
         InputStream in = lit.getInputStream();
         byte[] buf = new byte[BUF];
         for (int n; (n = in.read(buf)) >= 0; ) {
             out.write(buf, 0, n);
-            for (int i = 0; i < w.ops.size(); i++) if (w.opsKeys.get(i) != null) w.ops.get(i).update(buf, 0, n);
+            for (int i = 0; i < w.ops.size(); i++) if (w.opsKeys.get(i) != null && !w.unusable.contains(w.ops.get(i))) w.ops.get(i).update(buf, 0, n);
             for (int i = 0; i < w.prefixed.size(); i++) {
-                if (w.prefixedKeys.get(i) != null) w.prefixed.get(i).update(buf, 0, n);
+                if (w.prefixedKeys.get(i) != null && !w.unusable.contains(w.prefixed.get(i))) w.prefixed.get(i).update(buf, 0, n);
             }
         }
     }
@@ -423,7 +425,8 @@ public final class Engine {
     private InputStream open(PGPEncryptedDataList list, Walk w, char[] keyPass, char[] password)
         throws PGPException, HexadException, IOException {
         // GnuPG's own OCB packet (type 20) is authenticated too, although RFC 9580 does not define it.
-        boolean gnupgAead = list.extractSessionKeyEncryptedData().getEncData() instanceof AEADEncDataPacket;
+        PGPSessionKeyEncryptedData enc = list.extractSessionKeyEncryptedData();
+        boolean gnupgAead = enc.getEncData() instanceof AEADEncDataPacket;
         if (!list.isIntegrityProtected() && !gnupgAead) {
             throw new HexadException(HexadException.Kind.UNSUPPORTED,
                 "This message has no protection against tampering, so Hexad will not open it.");
@@ -434,6 +437,7 @@ public final class Engine {
         HexadException problem = null;
         PGPSessionKey session = null;
         boolean fromPassword = false;
+        OpenPGPKey opener = null;
         for (PGPEncryptedData d : list) {
             if (d instanceof PGPPBEEncryptedData) { allPq = false; anyPw = true; }
             else if (d instanceof PGPPublicKeyEncryptedData) {
@@ -449,7 +453,12 @@ public final class Engine {
                     OpenPGPKey.OpenPGPPrivateKey priv = Pgp.unlock(c.key, keyPass);
                     session = pk.getSessionKey(Pgp.IMPL.publicKeyDataDecryptorFactory(
                         priv.getKeyPair().getPrivateKey()));
+                    if (!complete(session, enc)) {
+                        session = null;
+                        throw new PGPException("the session key does not suit its cipher");
+                    }
                     w.decryptedWith = Keyring.fpr(c.owner);
+                    opener = c.owner;
                     break;
                 } catch (HexadException e) {
                     problem = e;
@@ -464,6 +473,10 @@ public final class Engine {
                 try {
                     session = ((PGPPBEEncryptedData) d).getSessionKey(
                         Pgp.IMPL.pbeDataDecryptorFactory(password.clone()));
+                    if (!complete(session, enc)) {
+                        session = null;
+                        throw new PGPException("the session key does not suit its cipher");
+                    }
                     fromPassword = true;
                     break;
                 } catch (PGPException | RuntimeException e) {
@@ -478,12 +491,16 @@ public final class Engine {
             throw new HexadException(HexadException.Kind.NO_KEY,
                 anyKey ? "Your key could not open this message." : "None of your secret keys can open this message.");
         }
-        PGPSessionKeyEncryptedData enc = list.extractSessionKeyEncryptedData(fromPassword);
+        enc = list.extractSessionKeyEncryptedData(fromPassword);
         try {
             InputStream in = enc.getDataStream(Pgp.IMPL.sessionKeyDataDecryptorFactory(session));
             w.cipher = Algorithms.cipher(cipherOf(enc, session)) + (gnupgAead ? " with AEAD (GnuPG OCB)"
                 : enc.isAEAD() ? " with AEAD (SEIPD v2)" : " (SEIPD v1)");
             w.postQuantum = allPq;
+            if (opener != null && !lists(opener, enc, cipherOf(enc, session))) {
+                w.warnings.add("The sender used " + Algorithms.cipher(cipherOf(enc, session))
+                    + " in a way your key does not say it accepts.");
+            }
             return new IntegrityProtectedInputStream(in, enc);
         } catch (PGPException | RuntimeException e) {
             // With SEIPD v1 a wrong password can yield a random session key that only fails here.
@@ -501,6 +518,29 @@ public final class Engine {
             return p.getCipherAlgorithm();
         }
         return session.getAlgorithm();
+    }
+
+    /** Whether the session key has the length its AES variant needs (RFC 9980, section 4.3.1). */
+    private static boolean complete(PGPSessionKey s, PGPSessionKeyEncryptedData enc) {
+        int c = cipherOf(enc, s);
+        return c < SymmetricKeyAlgorithmTags.AES_128 || c > SymmetricKeyAlgorithmTags.AES_256
+            || s.getKey().length == 16 + 8 * (c - SymmetricKeyAlgorithmTags.AES_128);
+    }
+
+    /** Whether a key says it accepts the encryption a message uses (RFC 9580, section 12.2; RFC 9980, section 7.1). */
+    private static boolean lists(OpenPGPCertificate c, PGPSessionKeyEncryptedData enc, int cipher) {
+        OpenPGPComponentKey p = c.getPrimaryKey();
+        boolean pq = c.getKeys().stream().anyMatch(k -> Algorithms.isPostQuantum(k.getAlgorithm()));
+        boolean implicit = cipher == SymmetricKeyAlgorithmTags.AES_128 || pq && cipher == SymmetricKeyAlgorithmTags.AES_256;
+        if (enc.getEncData() instanceof SymmetricEncIntegrityPacket s
+            && s.getVersion() == SymmetricEncIntegrityPacket.VERSION_2) {
+            if (implicit && s.getAeadAlgorithm() == AEADAlgorithmTags.OCB) return true;
+            PreferredAEADCiphersuites suites = p.getAEADCipherSuitePreferences();
+            return suites != null && Arrays.stream(suites.getAlgorithms()).anyMatch(
+                a -> a.getSymmetricAlgorithm() == cipher && a.getAeadAlgorithm() == s.getAeadAlgorithm());
+        }
+        PreferredAlgorithms sym = p.getSymmetricCipherPreferences();
+        return implicit || sym != null && Arrays.stream(sym.getPreferences()).anyMatch(a -> a == cipher);
     }
 
     private static void drain(InputStream in) throws IOException {
@@ -534,34 +574,48 @@ public final class Engine {
         try {
             List<PGPSignature> sigs = new ArrayList<>();
             PGPObjectFactory f = Pgp.IMPL.pgpObjectFactory(
-                PGPUtil.getDecoderStream(new ByteArrayInputStream(signature)));
+                Packets.open(new ByteArrayInputStream(signature)));
             for (Object o; (o = f.nextObject()) != null; ) {
                 if (o instanceof PGPSignatureList) for (PGPSignature s : (PGPSignatureList) o) sigs.add(s);
-                else if (!(o instanceof PGPMarker) && !(o instanceof PGPPadding)) {
-                    throw new PGPException("not a signature");
-                }
+                else throw new PGPException("not a signature");
             }
             if (sigs.isEmpty()) throw new PGPException("no signature found");
             List<Signer> keys = new ArrayList<>();
-            for (PGPSignature s : sigs) {
+            Set<Integer> unusable = new LinkedHashSet<>();
+            for (int i = 0; i < sigs.size(); i++) {
+                PGPSignature s = sigs.get(i);
                 Signer k = find(s.getKeyIdentifiers());
                 keys.add(k);
-                if (k != null) s.init(Pgp.IMPL.pgpContentVerifierBuilderProvider(), k.key.getPGPPublicKey());
+                if (k != null && !ready(() -> s.init(Pgp.IMPL.pgpContentVerifierBuilderProvider(), k.key.getPGPPublicKey()))) {
+                    unusable.add(i);
+                }
             }
             byte[] buf = new byte[BUF];
             for (int n; (n = data.read(buf)) >= 0; ) {
-                for (int i = 0; i < sigs.size(); i++) if (keys.get(i) != null) sigs.get(i).update(buf, 0, n);
+                for (int i = 0; i < sigs.size(); i++) if (keys.get(i) != null && !unusable.contains(i)) sigs.get(i).update(buf, 0, n);
             }
             List<SignatureResult> out = new ArrayList<>();
             for (int i = 0; i < sigs.size(); i++) {
                 PGPSignature s = sigs.get(i);
-                boolean typeOk = requiredType == null || s.getSignatureType() == requiredType;
+                boolean typeOk = !unusable.contains(out.size()) && (requiredType == null || s.getSignatureType() == requiredType);
                 out.add(judge(s, keys.get(i), () -> typeOk && s.verify()));
             }
             return out;
         } catch (PGPException | IOException | RuntimeException e) {
             throw new HexadException(HexadException.Kind.DAMAGED, "The signature could not be read ("
                 + Pgp.reason(e) + ").", e);
+        }
+    }
+
+    private interface Setup { void run() throws PGPException; }
+
+    /** False if a signature does not suit its key. Such a signature is invalid but must not stop the others. */
+    private static boolean ready(Setup s) {
+        try {
+            s.run();
+            return true;
+        } catch (PGPException | RuntimeException e) {
+            return false;
         }
     }
 
@@ -580,7 +634,7 @@ public final class Engine {
             }
             PGPOnePassSignature o = w.ops.get(i);
             Signer k = w.opsKeys.get(i);
-            out.add(judge(s, k, () -> o.verify(s)));
+            out.add(judge(s, k, () -> !w.unusable.contains(o) && o.verify(s)));
         }
         for (int i : stack) {
             out.add(new SignatureResult(SignatureResult.Status.INVALID, null, "unknown signer", null, null, false,
@@ -588,7 +642,7 @@ public final class Engine {
         }
         for (int i = 0; i < w.prefixed.size(); i++) {
             PGPSignature s = w.prefixed.get(i);
-            out.add(judge(s, w.prefixedKeys.get(i), s::verify));
+            out.add(judge(s, w.prefixedKeys.get(i), () -> !w.unusable.contains(s) && s.verify()));
         }
         return out;
     }
@@ -620,6 +674,7 @@ public final class Engine {
         String[] detail = new String[1];
         SignatureResult.Status st;
         try {
+            Rules.checking(s);
             st = check.run() ? judgePolicy(s, signer, made, detail) : SignatureResult.Status.INVALID;
         } catch (PGPException | RuntimeException e) {
             st = SignatureResult.Status.INVALID;
@@ -641,7 +696,7 @@ public final class Engine {
             detail[0] = "It is not a signature over a document.";
             return SignatureResult.Status.INVALID;
         }
-        if ((keyVersion == 6) != (s.getVersion() == 6) || (pq && s.getVersion() != 6)) {
+        if ((keyVersion == 6) != (s.getVersion() == 6) || (pq && s.getVersion() != 6) || !Rules.wellFormed(s)) {
             detail[0] = "The signature version does not match the key.";
             return SignatureResult.Status.INVALID;
         }
@@ -653,7 +708,7 @@ public final class Engine {
             detail[0] = "It is dated before the key was created.";
             return SignatureResult.Status.INVALID;
         }
-        if (!Pgp.POLICY.isAcceptableSignature(s) || (pq && !atLeast256Bits(s.getHashAlgorithm()))) {
+        if (!Pgp.POLICY.isAcceptableSignature(s)) {
             return SignatureResult.Status.WEAK;
         }
         if (!Pgp.POLICY.isAcceptableVerificationKey(signer.key.getPGPPublicKey())) return SignatureResult.Status.WEAK;
@@ -678,10 +733,5 @@ public final class Engine {
             if (e != null && !e.after(at)) return true;
         }
         return false;
-    }
-
-    private static boolean atLeast256Bits(int hash) {
-        return hash == HashAlgorithmTags.SHA256 || hash == HashAlgorithmTags.SHA384 || hash == HashAlgorithmTags.SHA512
-            || hash == HashAlgorithmTags.SHA3_256 || hash == HashAlgorithmTags.SHA3_512;
     }
 }

@@ -233,7 +233,8 @@ public final class Keyring {
         try {
             for (byte[] block : Pgp.armorBlocks(data)) {
                 for (OpenPGPCertificate c : Pgp.API.readKeyOrCertificate()
-                        .parseKeysOrCertificates(new ByteArrayInputStream(block))) {
+                        .parseKeysOrCertificates(Packets.open(new ByteArrayInputStream(block)))) {
+                    if (c instanceof OpenPGPKey) Rules.checkSecret((OpenPGPKey) c);
                     if (describe(c, false).status() == KeyInfo.Status.INVALID) {
                         throw new HexadException(HexadException.Kind.DAMAGED,
                             "The key " + fpr(c).substring(0, 16) + " has no valid self-signature, so it was not added.");

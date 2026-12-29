@@ -14,20 +14,18 @@ import org.bouncycastle.openpgp.PGPSignature;
 import org.bouncycastle.openpgp.api.OpenPGPApi;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate.OpenPGPComponentKey;
-import org.bouncycastle.openpgp.api.OpenPGPDefaultPolicy;
 import org.bouncycastle.openpgp.api.OpenPGPImplementation;
 import org.bouncycastle.openpgp.api.OpenPGPKey;
 import org.bouncycastle.openpgp.api.OpenPGPPolicy;
 import org.bouncycastle.openpgp.api.bc.BcOpenPGPApi;
-import org.bouncycastle.openpgp.api.bc.BcOpenPGPImplementation;
 
 /** Shared BouncyCastle set-up. Uses the lightweight API, so no JCA provider is registered. */
 final class Pgp {
     /** Decompressed output limit. Stops a small hostile file from filling the disk. */
     static final long MAX_DECOMPRESSED = 8L << 30;
 
-    static final OpenPGPPolicy POLICY = new OpenPGPDefaultPolicy().setMaximumDecompressedDataSize(MAX_DECOMPRESSED);
-    static final OpenPGPImplementation IMPL = new BcOpenPGPImplementation();
+    static final OpenPGPPolicy POLICY = new Rules().setMaximumDecompressedDataSize(MAX_DECOMPRESSED);
+    static final OpenPGPImplementation IMPL = Rules.implementation();
     static final OpenPGPApi API;
 
     static {
@@ -93,6 +91,7 @@ final class Pgp {
             try {
                 if (!POLICY.isAcceptableSignature(s)) continue;
                 s.init(IMPL.pgpContentVerifierBuilderProvider(), primary);
+                Rules.checking(s);
                 if (key.isPrimaryKey() ? s.verifyCertification(primary) : s.verifyCertification(primary, target)) {
                     return true;
                 }

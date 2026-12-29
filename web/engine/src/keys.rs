@@ -19,6 +19,7 @@ use smallvec::smallvec;
 
 use crate::{
     error::{Fail, Kind, Res, damaged, fail},
+    packets,
     policy::{self, Part},
 };
 
@@ -355,7 +356,9 @@ impl Keyring {
         }
         let mut found = Vec::new();
         for block in armor_blocks(data) {
-            let (iter, _) = PublicOrSecret::from_reader_many(std::io::Cursor::new(block))
+            let raw = if is_binary(block) { packets::small(block)? } else { packets::small(&packets::dearmor(block)?)? };
+            packets::exact_secrets(&raw)?;
+            let iter = PublicOrSecret::from_bytes_many(std::io::Cursor::new(raw.as_slice()))
                 .map_err(|e| damaged("The key data is damaged or not supported", e))?;
             for k in iter {
                 let k = k.map_err(|e| damaged("The key data is damaged or not supported", e))?;

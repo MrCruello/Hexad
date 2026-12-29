@@ -1,12 +1,16 @@
 package app.hexad.core;
 
 import java.nio.charset.StandardCharsets;
+import java.util.regex.Pattern;
 
 /** The cleartext signature framework (RFC 9580, section 7). */
 final class Cleartext {
     static final String BEGIN = "-----BEGIN PGP SIGNED MESSAGE-----";
     private static final String SIG = "-----BEGIN PGP SIGNATURE-----";
     private static final String END = "-----END PGP SIGNATURE-----";
+
+    /** Anything else after "Hash:" could pass for signed text (RFC 9580, section 6.2.2.3). */
+    private static final Pattern HASH = Pattern.compile("Hash: *[A-Za-z0-9-]+( *, *[A-Za-z0-9-]+)*");
 
     final String text;
     final String signature;
@@ -41,7 +45,7 @@ final class Cleartext {
         if (i == lines.length) throw bad("no signed text was found");
         // Only Hash headers are allowed. Showing anything else as signed would be a spoofing route.
         for (i++; i < lines.length && !trimEnd(lines[i]).isEmpty(); i++) {
-            if (!lines[i].startsWith("Hash: ")) throw bad("unexpected header in the signed text");
+            if (!HASH.matcher(trimEnd(lines[i])).matches()) throw bad("unexpected header in the signed text");
         }
         i++;
         StringBuilder text = new StringBuilder();

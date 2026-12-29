@@ -786,6 +786,7 @@ version = "1.0.0"
 dependencies = [
  "pgp",
  "rand",
+ "rsa",
  "serde",
  "serde_json",
  "smallvec",

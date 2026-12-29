@@ -8,3 +8,4 @@ local.properties
 *.keystore
 keystore.properties
 /windows/cache/
+__pycache__/
