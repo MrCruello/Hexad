@@ -79,6 +79,9 @@ java -jar hexad.jar decrypt report.pdf.pgp --out report.pdf
 Secret keys are locked with the passphrase (Argon2id and AES-256-OCB) unless you choose to have none.
 **Make a backup.** Uninstalling the Android app or clearing the browser's data deletes the keys.
 
+**Before updating the Android app from 1.0.0, make a backup and restart the phone.** Android 8 has a fault that can delete
+an app's files during an update if its storage was cleared before. Hexad guards against this from 1.1.0 on.
+
 ## Limits you should know
 
 - **No independent security review.** The cryptography comes from BouncyCastle (Windows, Android, Java) and

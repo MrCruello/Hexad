@@ -3,6 +3,8 @@ package app.hexad.android
 import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -70,8 +72,19 @@ class Work {
     fun reset() { error = null; outcome = null }
 }
 
+/**
+ * Android finds the cache folders it empties, at an update or on "Clear cache", by inode numbers noted on the app's data
+ * folder. After "Clear storage" these are out of date, and the folder with the keys can get such a number. Android 8
+ * then deletes the keys at the next update. Without the notes it goes by the folders' names.
+ */
+private fun forgetCacheMarks(app: Application) {
+    for (name in listOf("user.inode_cache", "user.inode_code_cache")) {
+        try { Os.removexattr(app.dataDir.path, name) } catch (_: ErrnoException) { /* Not there, or already right. */ }
+    }
+}
+
 class Model(app: Application) : AndroidViewModel(app) {
-    val ring = Keyring(File(app.filesDir, "keys"))
+    val ring = Keyring(File(app.filesDir, "keys").also { forgetCacheMarks(app) })
     val engine = Engine(ring)
     private val out = File(app.cacheDir, "shared")
 
