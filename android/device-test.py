@@ -37,7 +37,10 @@ def see(t, secs=60):
 
 
 def tap(t, last=False):
-    for _ in range(6):
+    if 'mInputShown=true' in sh('dumpsys input_method'):  # The keyboard would swallow the tap.
+        sh('input keyevent 111')
+        time.sleep(1.5)
+    for _ in range(14):
         hit = [b for x, b in nodes() if x == t and b[3] - b[1] > 8]
         if hit:
             b = hit[-1 if last else 0]
@@ -127,6 +130,7 @@ tap('Encrypt')
 tap('Structure of Alice')
 see('Key structure')
 tap('Add as recipient')
+sh('input swipe 540 1150 540 350 600')
 see('Every recipient key resists', 120)
 ok('structure opens from the recipient list and adds the key', t)
 t = time.time()

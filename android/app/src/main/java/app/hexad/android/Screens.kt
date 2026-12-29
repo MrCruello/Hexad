@@ -398,7 +398,11 @@ private fun NewKey(model: Model, close: () -> Unit) {
         NewPassFields(pass, "Passphrase")
         ExpiryField(until) { until = it }
         Heading("Type")
-        if (all) Column { KeyProfile.entries.forEach { Choice(it.label, it.description, it == type) { type = it } } }
+        if (all) Column { KeyProfile.entries.forEach {
+            Choice(it.label, it.description, it == type) { type = it }
+            if (it == type && (it == KeyProfile.MAX || it == KeyProfile.SLHDSA256S))
+                Note(Tone.WARN, "Slow on phones", "Creating or changing this key can take minutes. Keep Hexad open until it is done. You can also create it on a computer and import a backup here.")
+        } }
         else {
             Text(type.label)
             Hint(type.description)
