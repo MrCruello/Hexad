@@ -1,6 +1,7 @@
 use hexad_engine::{
     cleartext,
     error::Kind,
+    message::{MessageOptions, SignatureResult},
     keys::{KeyInfo, Keyring},
     policy::{SigStatus::*, now},
 };
@@ -37,7 +38,7 @@ fn round_trip(profile: &str) {
     let (out, d) = a.decrypt(&m, PASS, "").unwrap();
     assert_eq!(out, "Grüße\n".as_bytes());
     assert_eq!(d.post_quantum_encryption, pq);
-    assert_eq!(d.cipher.as_deref(), Some(if profile == "v4" { "AES-256 (SEIPD v1)" } else { "AES-256 with AEAD (SEIPD v2)" }));
+    assert_eq!(d.cipher.as_deref(), Some(if profile == "v4" { "AES-256 (SEIPD v1)" } else { "AES-256 OCB (SEIPD v2)" }));
     assert!(d.warnings.is_empty(), "{:?}", d.warnings);
     assert_eq!(d.signatures[0].status, ValidVerified, "{d:?}");
 
@@ -313,6 +314,65 @@ fn deceptive_names_are_made_visible() {
 
 fn last(r: &Keyring, fpr: &str) -> String {
     r.inspect_key(fpr).unwrap().parts.last().unwrap().fingerprint.clone()
+}
+
+#[test]
+fn several_signers_and_expiry() {
+    let (mut a, mut b) = (Keyring::default(), Keyring::default());
+    let new = a.generate("mldsa65", "Alice", PASS, None).unwrap().fingerprint;
+    let old = a.generate("v4", "Alice old", "other", None).unwrap().fingerprint;
+    let bob = b.generate("mldsa65", "Bob", PASS, None).unwrap().fingerprint;
+    a.import(b.export_public(&bob).unwrap().as_bytes()).unwrap();
+    for f in [&new, &old] {
+        b.import(a.export_public(f).unwrap().as_bytes()).unwrap();
+    }
+    let ok = |l: &[SignatureResult]| l.iter().map(|s| s.status).collect::<Vec<_>>() == [ValidUnverified; 2];
+    let signers = MessageOptions::default().sign(&new, PASS).sign(&old, "other").sign(&new, PASS);
+    let mut o = MessageOptions { recipients: vec![bob.clone()], signature_expires: Some(now() + 2 * DAY), ..signers.clone() };
+    let (t, d) = b.decrypt(&a.write(b"hi".to_vec(), &o).unwrap(), PASS, "").unwrap();
+    assert!(t == b"hi" && ok(&d.signatures), "{d:?}");
+    assert!(d.signatures[0].detail.as_ref().unwrap().starts_with("It expires on "));
+    let sig = a.sign_separately(b"a\nb\n", true, &signers).unwrap();
+    assert!(ok(&b.verify_detached(b"a\r\nb\r\n", &sig).unwrap()));
+    let sig = a.sign_separately(b"a\nb\n", false, &signers).unwrap();
+    assert!(ok(&b.verify_detached(b"a\nb\n", &sig).unwrap()) && !ok(&b.verify_detached(b"a\r\nb\r\n", &sig).unwrap()));
+    let clear = a.sign_readable("text", &signers).unwrap();
+    assert!(clear.contains("Hash: SHA512") && ok(&b.verify_cleartext(&clear).unwrap().1));
+    o.signature_expires = Some(now() - 1);
+    assert!(a.write(b"hi".to_vec(), &o).is_err());
+    assert!(a.sign_readable("text", &MessageOptions::default()).is_err());
+}
+
+#[test]
+fn hidden_recipients_passwords_padding_and_compression() {
+    let mut a = Keyring::default();
+    let new = a.generate("mldsa65", "New", PASS, None).unwrap().fingerprint;
+    let old = a.generate("v4", "Old", "other", None).unwrap().fingerprint;
+    let none = Keyring::default();
+    let mut o = MessageOptions { recipients: vec![new.clone(), old.clone()], hide_recipients: true, ..Default::default() };
+    o.passwords = vec!["one".into()];
+    let m = a.write(b"hi".to_vec(), &o).unwrap();
+    assert_eq!(a.inspect(&m).unwrap().recipients, ["hidden recipient", "hidden recipient"]);
+    // The other key has another passphrase, which must not get in the way.
+    assert_eq!(a.decrypt(&m, PASS, "").unwrap().1.decrypted_with, Some(new.clone()));
+    assert_eq!(a.decrypt(&m, "other", "").unwrap().1.decrypted_with, Some(old));
+    assert_eq!(none.decrypt(&m, "", "one").unwrap().0, b"hi");
+    o.passwords.push("two".into());
+    assert!(a.write(b"hi".to_vec(), &o).unwrap_err().message.contains("Only one password"));
+    o.recipients.pop();
+    assert_eq!(none.decrypt(&a.write(b"hi".to_vec(), &o).unwrap(), "", "two").unwrap().0, b"hi");
+
+    let mut o = MessageOptions { recipients: vec![new], armor: false, ..Default::default() };
+    let size = |o: &MessageOptions, n: usize| a.write(vec![b'x'; n], o).unwrap().len();
+    assert_eq!(size(&o, 1040), size(&o, 1050));
+    let big = vec![7; 300_000];
+    assert_eq!(a.decrypt(&a.write(big.clone(), &o).unwrap(), PASS, "").unwrap().0, big);
+    o.compress = true;
+    let m = a.write(big.clone(), &o).unwrap();
+    assert!(m.len() < 10_000 && a.decrypt(&m, PASS, "").unwrap().0 == big);
+    o.hide_size = false;
+    o.compress = false;
+    assert_eq!(size(&o, 1050) - size(&o, 1040), 10);
 }
 
 /// The view must name exactly the parts a message really goes to.

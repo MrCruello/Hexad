@@ -280,7 +280,11 @@ impl Editor {
                 HashAlgorithm::Sha384,
                 HashAlgorithm::Sha256
             ]),
-            SubpacketData::PreferredCompressionAlgorithms(smallvec![CompressionAlgorithm::Uncompressed]),
+            SubpacketData::PreferredCompressionAlgorithms(smallvec![
+                CompressionAlgorithm::Uncompressed,
+                CompressionAlgorithm::ZLIB,
+                CompressionAlgorithm::ZIP
+            ]),
         ];
         if v2 {
             main.push(SubpacketData::PreferredAeadAlgorithms(smallvec![

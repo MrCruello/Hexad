@@ -75,7 +75,7 @@ class EngineTest {
         DecryptResult d = ea.decrypt(in(m), o, PASS, null);
         assertEquals("Grüße\n", o.toString(StandardCharsets.UTF_8));
         assertEquals(p.encryption.postQuantum, d.postQuantumEncryption());
-        assertEquals(p == KeyProfile.V4 ? "AES-256 (SEIPD v1)" : "AES-256 with AEAD (SEIPD v2)", d.cipher());
+        assertEquals(p == KeyProfile.V4 ? "AES-256 (SEIPD v1)" : "AES-256 OCB (SEIPD v2)", d.cipher());
         assertEquals(List.of(), d.warnings());
         assertEquals(SignatureResult.Status.VALID_VERIFIED, d.signatures().get(0).status());
 

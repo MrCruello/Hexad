@@ -3,7 +3,7 @@
 use pgp::{
     composed::SignedPublicKey,
     crypto::{aead::AeadAlgorithm, sym::SymmetricKeyAlgorithm as Sym},
-    types::KeyDetails,
+    types::{CompressionAlgorithm, KeyDetails},
 };
 
 use crate::policy;
@@ -59,6 +59,17 @@ pub fn accepts(c: &SignedPublicKey, cipher: Sym, mode: Option<AeadAlgorithm>) ->
         }
         None => implicit || sig.is_some_and(|s| s.preferred_symmetric_algs().contains(&cipher)),
     }
+}
+
+/// The first compression every recipient accepts, or none (RFC 9580, section 12.3.1).
+pub fn compression(certs: &[&SignedPublicKey]) -> CompressionAlgorithm {
+    let accepts = |c: &&&SignedPublicKey, a| {
+        policy::primary_self_sig(c, policy::now()).is_some_and(|s| s.preferred_compression_algs().contains(&a))
+    };
+    [CompressionAlgorithm::ZLIB, CompressionAlgorithm::ZIP]
+        .into_iter()
+        .find(|a| certs.iter().all(|c| accepts(&c, *a)))
+        .unwrap_or(CompressionAlgorithm::Uncompressed)
 }
 
 pub fn cipher_name(a: Sym) -> String {

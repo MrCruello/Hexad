@@ -8,6 +8,7 @@ import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 
+import org.bouncycastle.bcpg.CompressionAlgorithmTags;
 import org.bouncycastle.bcpg.AEADAlgorithmTags;
 import org.bouncycastle.bcpg.BCPGObject;
 import org.bouncycastle.bcpg.HashAlgorithmTags;
@@ -87,7 +88,8 @@ final class KeyEditor {
                 new int[] {SymmetricKeyAlgorithmTags.AES_256, SymmetricKeyAlgorithmTags.AES_128});
             g.setPreferredHashAlgorithms(false, new int[] {HashAlgorithmTags.SHA512, HashAlgorithmTags.SHA3_512,
                 HashAlgorithmTags.SHA384, HashAlgorithmTags.SHA256});
-            g.setPreferredCompressionAlgorithms(false, new int[] {0});
+            g.setPreferredCompressionAlgorithms(false, new int[] {CompressionAlgorithmTags.UNCOMPRESSED,
+                CompressionAlgorithmTags.ZLIB, CompressionAlgorithmTags.ZIP});
             if (v2) {
                 g.setPreferredAEADCiphersuites(PreferredAEADCiphersuites.builder(false)
                     .addCombination(SymmetricKeyAlgorithmTags.AES_256, AEADAlgorithmTags.OCB)

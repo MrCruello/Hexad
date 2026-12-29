@@ -578,7 +578,7 @@ fn code(compromised: bool) -> RevocationCode {
 }
 
 /// Bytes that are already in OpenPGP format.
-struct Raw(Vec<u8>);
+pub struct Raw(pub Vec<u8>);
 
 impl Serialize for Raw {
     fn to_writer<W: std::io::Write>(&self, w: &mut W) -> pgp::errors::Result<()> {

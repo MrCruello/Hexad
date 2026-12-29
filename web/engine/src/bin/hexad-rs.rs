@@ -6,7 +6,8 @@ use std::{fs, path::Path, process::ExitCode};
 use hexad_engine::{
     error::{Fail, Kind, Res, fail},
     keys::Keyring,
-    message::SignatureResult,
+    policy::day,
+    message::{MessageOptions, SignatureResult},
     structure::KeyStructure,
 };
 
@@ -59,17 +60,6 @@ fn date(s: &str) -> Res<Option<u64>> {
     Ok(Some(((y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + d - 1 - 719_468) * 86_400) as u64))
 }
 
-fn day(t: u64) -> String {
-    let z = t as i64 / 86_400 + 719_468;
-    let e = z / 146_097;
-    let r = z % 146_097;
-    let y = (r - r / 1460 + r / 36_524 - r / 146_096) / 365;
-    let n = r - (365 * y + y / 4 - y / 100);
-    let m = (5 * n + 2) / 153;
-    let (d, m) = (n - (153 * m + 2) / 5 + 1, if m < 10 { m + 3 } else { m - 9 });
-    format!("{:04}-{m:02}-{d:02}", y + e * 400 + i64::from(m <= 2))
-}
-
 /// The same text as `KeyStructure.describe` in Java.
 fn describe(k: &KeyStructure) -> String {
     use std::fmt::Write;
@@ -109,6 +99,8 @@ fn run() -> Res<bool> {
     let mut args = std::env::args().skip(1).peekable();
     let (mut home, mut pass, mut new_pass, mut password, mut sign, mut out, mut to, mut binary) =
         (String::from("."), String::new(), String::new(), String::new(), None, None, Vec::new(), false);
+    let (mut signers, mut passes, mut text) = (Vec::new(), Vec::new(), false);
+    let mut o = MessageOptions::default();
     let (mut expires, mut reason, mut replaces, mut subkey, mut name) = (None, String::new(), None, None, None);
     let (mut compromised, mut main, mut public, mut withdraw) = (false, false, false, false);
     let mut pos = Vec::new();
@@ -116,10 +108,24 @@ fn run() -> Res<bool> {
         let mut value = || args.next().unwrap_or_default();
         match a.as_str() {
             "--home" => home = value(),
-            "--passphrase-file" => pass = fs::read_to_string(value()).map_err(io)?.trim_end().into(),
+            "--passphrase-file" => {
+                pass = fs::read_to_string(value()).map_err(io)?.trim_end().into();
+                passes.push(pass.clone());
+            }
             "--new-passphrase-file" => new_pass = fs::read_to_string(value()).map_err(io)?.trim_end().into(),
-            "--password-file" => password = fs::read_to_string(value()).map_err(io)?.trim_end().into(),
-            "--sign" => sign = Some(value()),
+            "--password-file" => {
+                password = fs::read_to_string(value()).map_err(io)?.trim_end().into();
+                o.passwords.push(password.clone());
+            }
+            "--hide-recipients" => o.hide_recipients = true,
+            "--no-padding" => o.hide_size = false,
+            "--compress" => o.compress = true,
+            "--signature-expires" => o.signature_expires = date(&value())?,
+            "--text" => text = true,
+            "--sign" => {
+                sign = Some(value());
+                signers.extend(sign.clone());
+            }
             "--to" => to.push(value()),
             "--out" => out = Some(value()),
             "--binary" => binary = true,
@@ -136,6 +142,12 @@ fn run() -> Res<bool> {
         }
     }
     let home = Path::new(&home);
+    // Passphrases belong to the signers in order; the last one serves for the rest.
+    for (i, f) in signers.iter().enumerate() {
+        o = o.sign(f, passes.get(i).or(passes.last()).map_or("", |p| p));
+    }
+    o.recipients = to;
+    o.armor = !binary;
     let mut r = load(home)?;
     let read = |i: usize| fs::read(pos.get(i).map(String::as_str).unwrap_or("")).map_err(io);
     let write = |d: &[u8]| match &out {
@@ -186,17 +198,17 @@ fn run() -> Res<bool> {
         "list" => println!("{}", serde_json::to_string_pretty(&r.list()).unwrap()),
         "export" => write(r.export_public(&arg(1))?.as_bytes())?,
         "export-secret" => write(r.export_secret(&arg(1))?.as_bytes())?,
-        "encrypt" => write(&r.encrypt(read(1)?, &to, &password, sign.as_deref(), &pass, !binary)?)?,
+        "encrypt" => write(&r.write(read(1)?, &o)?)?,
         "decrypt" => {
             let (d, i) = r.decrypt(&read(1)?, &pass, &password)?;
             write(&d)?;
             eprintln!("{}", serde_json::to_string(&i).unwrap());
             return Ok(i.signatures.is_empty() || report(&i.signatures));
         }
-        "sign" => write(&r.sign_detached(&read(1)?, sign.as_deref().unwrap_or(""), &pass, !binary)?)?,
+        "sign" => write(&r.sign_separately(&read(1)?, text, &o)?)?,
         "clearsign" => {
             let t = String::from_utf8_lossy(&read(1)?).into_owned();
-            write(r.sign_cleartext(&t, sign.as_deref().unwrap_or(""), &pass)?.as_bytes())?;
+            write(r.sign_readable(&t, &o)?.as_bytes())?;
         }
         "verify" if pos.len() > 2 => return Ok(report(&r.verify_detached(&read(2)?, &read(1)?)?)),
         "verify" => {

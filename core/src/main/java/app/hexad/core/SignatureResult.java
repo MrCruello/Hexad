@@ -12,6 +12,7 @@ public record SignatureResult(Status status, String signerFingerprint, String si
         KEY_EXPIRED("The signing key had expired when this was signed"),
         KEY_REVOKED("The signing key has been revoked"),
         SIGNATURE_EXPIRED("The signature has expired"),
+        OTHER_RECIPIENT("Genuine, but made for other recipients. Someone may have passed it on to you"),
         WEAK("The signature uses an algorithm that is no longer considered safe"),
         INVALID("INVALID signature. The content may have been altered");
 

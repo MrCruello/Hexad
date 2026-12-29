@@ -193,6 +193,52 @@ def editing(p, maker, d):
     return n + 14
 
 
+def options(maker, _, d):
+    """The less common ways to write a message."""
+    a, b = Side(maker, d), Side("rust" if maker == "java" else "java", d)
+    new, old = (a("generate", p, f"Alice {p}").decode().split()[-1] for p in ("mldsa65", "v4"))
+    bob = b("generate", "max", "Bob").decode().split()[-1]
+    for x, y, keys in ((a, b, (new, old)), (b, a, (bob,))):
+        for k in keys:
+            x("export", k, "--out", d / "pub")
+            y("import", d / "pub")
+    body, text, crlf = d / "body", d / "text", d / "crlf"
+    body.write_bytes(BODY)
+    text.write_bytes(b"one\ntwo\n")
+    crlf.write_bytes(b"one\r\ntwo\r\n")
+    both = ("--sign", new, "--sign", old)
+    until = ("--signature-expires", "2090-01-02")
+
+    def opened(*args, by=b, want=BODY, **kw):
+        a("encrypt", body, "--out", d / "m", *args, pw=kw.get("write"))
+        by("decrypt", d / "m", "--out", d / "o", pw=kw.get("read"))
+        same((d / "o").read_bytes(), want, str(args))
+        return (d / "m").stat().st_size
+
+    opened("--to", bob, *both, *until)
+    opened("--to", bob, "--hide-recipients", *both, write="word")
+    opened("--to", bob, "--to", old, "--hide-recipients", *both)
+    (d / "secret-more").write_text("more")
+    c = Side(b.engine, d / "stranger")
+    c("import", d / "pub", code=0)
+    a("encrypt", body, "--password-file", d / "secret-more", "--out", d / "m", pw="word")
+    for p in ("more", "word"):
+        c("decrypt", d / "m", "--out", d / "o", pw=p)
+    c("decrypt", d / "m", "--out", d / "o", pw="none", code=2)
+    body.write_bytes(BODY[:300] * 1000)
+    small = opened("--to", bob, "--compress", *both, want=BODY[:300] * 1000)
+    if small > 100_000:
+        raise AssertionError(f"not compressed: {small}")
+    opened("--to", bob, "--no-padding", want=BODY[:300] * 1000)
+    for how, other in (("--text", 0), ("--binary", 1)):
+        a("sign", text, *both, *until, how, "--out", d / "s")
+        b("verify", d / "s", text)
+        b("verify", d / "s", crlf, code=other)
+    a("clearsign", text, *both, *until, "--out", d / "c")
+    b("verify", d / "c")
+    return 17
+
+
 def vectors(_, __, d):
     """Keys other people made, including odd and damaged ones."""
     sides = [Side(e, d) for e in ENGINES]
@@ -247,11 +293,16 @@ def gpg_v4(engine, _, d):
         same(gpg("--decrypt", d / "m"), BODY, "to gpg")
         gpg("-o", d / "g2", "-u", fpr, "--detach-sign", body)
         e("verify", d / "g2", body)
+        e("encrypt", body, "--to", fpr, "--hide-recipients", "--compress", "--sign", fpr, "--out", d / "m2", key="")
+        same(gpg("--decrypt", d / "m2"), BODY, "hidden recipient, to gpg")
+        gpg("-o", d / "g3", "-R", fpr, "--sign", "-u", fpr, "--encrypt", body)
+        e("decrypt", d / "g3", "--out", d / "o3", key="")
+        same((d / "o3").read_bytes(), BODY, "hidden recipient, from gpg")
         e("revocation-certificate", fpr, "--out", d / "rev", key="")
         gpg("--trust-model", "pgp", "--import", d / "rev")
         if not any(l.startswith("pub:r") for l in gpg("--with-colons", "-k", fpr).decode().split("\n")):
             raise AssertionError("GnuPG does not accept the revocation certificate")
-        return 9
+        return 13
     finally:
         subprocess.run(["gpgconf", "--homedir", str(gh), "--kill", "gpg-agent"], capture_output=True)
         shutil.rmtree(gh, ignore_errors=True)
@@ -338,6 +389,7 @@ def main():
             for algo in ("rsa3072", "future-default"):
                 start(f"{engine} with gpg, {algo}", gpg_case, engine, algo)
             start(f"{engine} with gpg, own v4 key", gpg_v4, engine, None)
+            start(f"message options with {engine}", options, engine, None)
         start("descriptions of keys by others", vectors, None, None)
         bad = 0
         for f in concurrent.futures.as_completed(jobs):

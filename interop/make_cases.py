@@ -151,6 +151,7 @@ sig("creation time only unhashed", "5.2.3.11", 0, dated=False, unhashed=sub(2, b
 sig("unknown subpacket", "5.2.3.7", 1, extra=sub(100, b"x"))
 sig("unknown critical subpacket", "5.2.3.7", 0, extra=sub(100, b"x", True))
 note = b"\0\0\0\0" + be(8, 2) + be(1, 2) + b"a@b.test" + b"x"
+sig("made for a recipient, but not in an encrypted message", "5.2.3.36", 0, extra=sub(35, b"\x06" + os.urandom(32), True))
 sig("notation", "5.2.3.24", 1, extra=sub(20, note))
 sig("critical notation nobody knows", "5.2.3.24", 0, extra=sub(20, note, True))
 sig("signature that has expired", "5.2.3.18", 0, extra=sub(3, be(60, 4)))
@@ -281,10 +282,12 @@ key("secret key with extra octets", "5.5.3", "-", packet(5, prim.secret_body(b"\
 # ---- which encryption a key gets -------------------------------------------------------------------------------------
 suites = lambda *a: sub(39, bytes(x for p in a for x in p))
 for name, prefs, want in (
-        ("lists both", PREFS, "AES-256 with AEAD (SEIPD v2)"),
-        ("lists only aes128", only128, "AES-128 with AEAD (SEIPD v2)"),
-        ("lists no cipher suites", sub(30, b"\x09") + sub(11, bytes([AES256])), "AES-128 with AEAD (SEIPD v2)"),
-        ("lists only unknown cipher suites", sub(30, b"\x09") + suites((99, 99)), "AES-128 with AEAD (SEIPD v2)"),
+        ("lists both", PREFS, "AES-256 OCB (SEIPD v2)"),
+        ("lists only aes128", only128, "AES-128 OCB (SEIPD v2)"),
+        ("lists no cipher suites", sub(30, b"\x09") + sub(11, bytes([AES256])), "AES-128 OCB (SEIPD v2)"),
+        ("lists only unknown cipher suites", sub(30, b"\x09") + suites((99, 99)), "AES-128 OCB (SEIPD v2)"),
+        ("prefers gcm", sub(30, b"\x09") + suites((AES256, 3), (AES256, 2)), "AES-256 GCM (SEIPD v2)"),
+        ("prefers eax", sub(30, b"\x09") + suites((AES256, 1), (AES128, 2)), "AES-256 EAX (SEIPD v2)"),
         ("no aead, lists aes256", sub(30, b"\x01") + sub(11, bytes([AES256])), "AES-256 (SEIPD v1)"),
         ("no aead, lists aes128", sub(30, b"\x01") + sub(11, bytes([AES128])), "AES-128 (SEIPD v1)"),
         ("no aead, lists only old ciphers", sub(30, b"\x01") + sub(11, bytes([2, 3])), "AES-128 (SEIPD v1)"),

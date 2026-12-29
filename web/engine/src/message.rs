@@ -3,30 +3,35 @@
 use std::{
     borrow::Cow,
     io::{Cursor, Read},
+    num::NonZero,
 };
 
 use pgp::{
     composed::{
         DecryptionOptions, Deserializable, DetachedSignature, Edata, Esk, Message, MessageBuilder, PlainSessionKey,
-        TheRing,
-        decrypt_session_key_with_password,
+        SignedPublicKey, SubpacketConfig, TheRing, decrypt_session_key_with_password,
     },
-    crypto::{
-        aead::ChunkSize,
-        hash::HashAlgorithm,
+    crypto::{aead::ChunkSize, hash::HashAlgorithm},
+    packet::{
+        PacketTrait, ProtectedDataConfig, PublicKeyEncryptedSessionKey, Signature, SignatureType, SignatureVersion,
+        Subpacket, SubpacketData, SymEncryptedProtectedData, SymEncryptedProtectedDataConfig,
+        SymKeyEncryptedSessionKey,
     },
-    packet::{ProtectedDataConfig, Signature, SignatureType, SymEncryptedProtectedDataConfig},
     ser::Serialize,
-    types::{DecryptionKey, EskType, KeyDetails, Password, PkeskVersion, SecretParams, SigningKey, StringToKey, Tag},
+    types::{
+        DecryptionKey, EskType, ExpirationDuration, Fingerprint, KeyDetails, KeyVersion, Password, PkeskVersion,
+        SecretParams, SigningKey, StringToKey, Tag, Timestamp,
+    },
 };
+use rand::Rng;
 
 use crate::{
     cleartext,
     error::{Fail, Kind, Res, damaged, fail},
-    keys::{self, Key, KeyInfo, Keyring, armor, hash, hex},
+    keys::{self, Key, KeyInfo, Keyring, Raw, armor, hash, hex},
     packets,
     policy::{self, Part, SigStatus},
-    suite::{self, cipher_name},
+    suite::{self, Suite, cipher_name},
 };
 
 /// The most a message may expand to. The browser build keeps everything in memory.
@@ -81,6 +86,73 @@ impl MessageInfo {
     fn simple(typ: &'static str) -> Self {
         MessageInfo { typ, usable_keys: vec![], recipients: vec![], password_accepted: false }
     }
+}
+
+/// What to do with a message. With neither recipients nor passwords it is only signed.
+/// Mirrors `core/.../MessageOptions.java`.
+#[derive(serde::Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MessageOptions {
+    /// Fingerprints of the keys to encrypt to.
+    pub recipients: Vec<String>,
+    /// Each of these opens the message too.
+    pub passwords: Vec<String>,
+    pub signers: Vec<Signer>,
+    /// Leaves out which keys the message is for.
+    pub hide_recipients: bool,
+    /// Adds random data so that the size does not give away the exact length. Only possible with SEIPD version 2.
+    pub hide_size: bool,
+    /// Compresses the content, if every recipient accepts that. The size then says something about the content.
+    pub compress: bool,
+    /// When the signatures stop being valid.
+    pub signature_expires: Option<u64>,
+    pub armor: bool,
+}
+
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct Signer {
+    pub fingerprint: String,
+    pub passphrase: String,
+}
+
+impl Default for MessageOptions {
+    fn default() -> Self {
+        MessageOptions {
+            recipients: vec![],
+            passwords: vec![],
+            signers: vec![],
+            hide_recipients: false,
+            hide_size: true,
+            compress: false,
+            signature_expires: None,
+            armor: true,
+        }
+    }
+}
+
+impl MessageOptions {
+    pub fn sign(mut self, fingerprint: &str, passphrase: &str) -> Self {
+        self.signers.push(Signer { fingerprint: fingerprint.into(), passphrase: passphrase.into() });
+        self
+    }
+}
+
+/// The size to round up to. Only the few leading bits of it depend on the content, so it gives away very little, and it
+/// is at most 12 percent larger ("Padme", from the paper on PURBs).
+fn rounded(size: u64) -> u64 {
+    if size <= 256 {
+        return 256;
+    }
+    let e = size.ilog2();
+    let mask = (1u64 << (e - e.ilog2() - 1)) - 1;
+    (size + mask) & !mask
+}
+
+/// Where a signature came from, as far as that matters for judging it.
+enum Context<'a> {
+    Separate,
+    Password,
+    Key(&'a Key),
 }
 
 fn contains(hay: &[u8], needle: &str) -> bool {
@@ -175,6 +247,8 @@ fn private(key: &Key, part: Part) -> Option<Private<'_>> {
 
 struct Walk {
     out: DecryptResult,
+    /// Fingerprint of the key that opened the message; none if a password did, or it was not encrypted.
+    opener: Option<String>,
     from_password: bool,
 }
 
@@ -216,7 +290,7 @@ impl Keyring {
         Ok(k)
     }
 
-    /// Encrypts, and signs if `signer` is given. With neither recipients nor password, only signs.
+    /// The simple form: at most one password and one signer, and everything else as usual.
     pub fn encrypt(
         &self,
         data: Vec<u8>,
@@ -224,113 +298,149 @@ impl Keyring {
         password: &str,
         signer: Option<&str>,
         signer_pass: &str,
-        armored: bool,
+        armor: bool,
     ) -> Res<Vec<u8>> {
-        if recipients.is_empty() && password.is_empty() && signer.is_none() {
+        let mut o = MessageOptions { recipients: recipients.to_vec(), armor, ..Default::default() };
+        if !password.is_empty() {
+            o.passwords.push(password.into());
+        }
+        self.write(data, &if let Some(s) = signer { o.sign(s, signer_pass) } else { o })
+    }
+
+    pub fn write(&self, data: Vec<u8>, o: &MessageOptions) -> Res<Vec<u8>> {
+        let secret = !o.recipients.is_empty() || !o.passwords.is_empty();
+        if !secret && o.signers.is_empty() {
             return fail(Kind::InvalidInput, "Choose a recipient or enter a password.");
         }
         let bad = |e: pgp::errors::Error| damaged("Could not encrypt", e);
-        let mut certs: Vec<&Key> = Vec::new();
-        for r in recipients {
+        let mut certs: Vec<&SignedPublicKey> = Vec::new();
+        for r in &o.recipients {
             let k = self.get(r)?;
             let info = k.info(false);
             if !info.can_encrypt {
                 let why = if info.status == "VALID" { "sign-only".into() } else { info.status.to_lowercase() };
                 return fail(Kind::InvalidInput, format!("Cannot encrypt to {}: the key is {why}.", info.name()));
             }
-            if !certs.iter().any(|c| c.fingerprint() == k.fingerprint()) {
-                certs.push(k);
+            if !certs.iter().any(|c| c.primary_key.fingerprint() == k.public.primary_key.fingerprint()) {
+                certs.push(&k.public);
             }
         }
-        let signing = signer.map(|s| self.signing_key(s, signer_pass)).transpose()?;
+        let suite = suite::negotiate(&certs);
+        // In the old format a reader cannot tell for sure which password entry is theirs.
+        if secret && suite.mode.is_none() && o.passwords.len() > 1 {
+            return fail(
+                Kind::InvalidInput,
+                "Only one password is possible here, because a recipient's key does not support the newer message format.",
+            );
+        }
         let mut rng = rand::rng();
+
+        // The content: one literal data packet with its signatures around it.
         // rPGP never records a file name (signatures do not cover it), so there is none to pass.
         let mut plain = MessageBuilder::from_bytes("", data);
-        if let Some(k) = &signing {
-            plain.sign(k.signer(), Password::from(signer_pass), hash());
+        // Naming the recipients in the signature keeps them from passing it on as if it were meant for others.
+        // It would give hidden ones away, and somebody who only has a password is not among them.
+        let bind = o.passwords.is_empty() && !o.hide_recipients;
+        let only: Vec<_> = certs.iter().filter(|_| bind).map(|c| c.primary_key.fingerprint()).collect();
+        for (k, pass) in self.signers(o)? {
+            let sub = subpackets(k.signer(), signature_life(o)?, &only).map_err(bad)?;
+            plain.sign_with_subpackets(k.signer(), Password::from(pass), hash(), sub);
         }
-
-        macro_rules! finish {
-            ($b:expr) => {
-                if armored {
-                    $b.to_armored_string(&mut rng, armor()).map(String::into_bytes).map_err(bad)
-                } else {
-                    $b.to_vec(&mut rng).map_err(bad)
-                }
-            };
+        if o.compress {
+            plain.compression(suite::compression(&certs));
         }
-        macro_rules! recipients {
-            ($b:expr) => {
-                for c in &certs {
-                    for p in policy::encryption_parts(&c.public) {
-                        match p {
-                            Part::Primary => $b.encrypt_to_key(&mut rng, &c.public.primary_key),
-                            Part::Sub(i) => $b.encrypt_to_key(&mut rng, &c.public.public_subkeys[i].key),
-                        }
-                        .map_err(bad)?;
-                    }
-                }
-            };
-        }
-
-        if certs.is_empty() && password.is_empty() {
-            return finish!(plain);
-        }
-        let suite = suite::negotiate(&certs.iter().map(|c| &c.public).collect::<Vec<_>>());
-        let cipher = suite.cipher;
-        if let Some(mode) = suite.mode {
-            let mut b = plain.seipd_v2(&mut rng, cipher, mode, ChunkSize::C64KiB);
-            recipients!(b);
-            if !password.is_empty() {
-                let s2k = StringToKey::new_argon2(&mut rng, 3, 4, 16);
-                b.encrypt_with_password(&mut rng, s2k, &Password::from(password)).map_err(bad)?;
+        if !secret {
+            return if o.armor {
+                plain.to_armored_string(&mut rng, armor()).map(String::into_bytes)
+            } else {
+                plain.to_vec(&mut rng)
             }
-            finish!(b)
-        } else {
-            let mut b = plain.seipd_v1(&mut rng, cipher);
-            recipients!(b);
-            if !password.is_empty() {
-                // Argon2 needs a version 6 session-key packet, which SEIPD v1 messages cannot carry.
-                let s2k = StringToKey::new_iterated(&mut rng, HashAlgorithm::Sha256, 0xff);
-                b.encrypt_with_password(s2k, &Password::from(password)).map_err(bad)?;
-            }
-            finish!(b)
+            .map_err(bad);
         }
+        let mut inner = plain.to_vec(&mut rng).map_err(bad)?;
+        if o.hide_size && suite.mode.is_some() {
+            // One octet for the type and five for the length come before the random data (RFC 9580, section 5.14).
+            let size = rounded(inner.len() as u64 + 6) as usize - inner.len() - 6;
+            inner.extend([0xd5, 0xff]);
+            inner.extend((size as u32).to_be_bytes());
+            let start = inner.len();
+            inner.resize(start + size, 0);
+            rng.fill_bytes(&mut inner[start..]);
+        }
+        let out = seal(inner, &certs, o, suite, &mut rng).map_err(bad)?;
+        if !o.armor {
+            return Ok(out);
+        }
+        let mut text = Vec::with_capacity(out.len() / 47 * 65 + 200);
+        pgp::armor::write(&Raw(out), pgp::armor::BlockType::Message, &mut text, None, false).map_err(bad)?;
+        Ok(text)
     }
 
-    fn sign_over(&self, data: &[u8], text: bool, signer: &str, pass: &str) -> Res<DetachedSignature> {
-        let k = self.signing_key(signer, pass)?;
-        let pw = Password::from(pass);
+    /// The signing keys, each once, checked to open with their passphrases.
+    fn signers<'a>(&'a self, o: &'a MessageOptions) -> Res<Vec<(Private<'a>, &'a str)>> {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut out = Vec::new();
+        for s in &o.signers {
+            if !seen.contains(&s.fingerprint.as_str()) {
+                seen.push(&s.fingerprint);
+                out.push((self.signing_key(&s.fingerprint, &s.passphrase)?, s.passphrase.as_str()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn sign_over(&self, data: &[u8], text: bool, o: &MessageOptions) -> Res<Vec<Signature>> {
+        if o.signers.is_empty() {
+            return fail(Kind::InvalidInput, "Choose the key to sign with.");
+        }
+        let life = signature_life(o)?;
+        let bad = |e| damaged("Could not sign", e);
         let mut rng = rand::rng();
-        macro_rules! sign {
-            ($k:expr) => {
-                if text {
-                    DetachedSignature::sign_text_data(&mut rng, $k, &pw, hash(), data)
-                } else {
-                    DetachedSignature::sign_binary_data(&mut rng, $k, &pw, hash(), data)
-                }
+        let mut out = Vec::new();
+        for (k, pass) in self.signers(o)? {
+            let pw = Password::from(pass);
+            let sub = subpackets(k.signer(), life, &[]).map_err(bad)?;
+            macro_rules! sign {
+                ($k:expr) => {
+                    if text {
+                        DetachedSignature::sign_text_data_with_subpackets(&mut rng, $k, &pw, hash(), data, sub)
+                    } else {
+                        DetachedSignature::sign_binary_data_with_subpackets(&mut rng, $k, &pw, hash(), data, sub)
+                    }
+                };
+            }
+            let sig = match k {
+                Private::Primary(k) => sign!(k),
+                Private::Sub(k) => sign!(k),
             };
+            out.push(sig.map_err(bad)?.signature);
         }
-        match k {
-            Private::Primary(k) => sign!(k),
-            Private::Sub(k) => sign!(k),
-        }
-        .map_err(|e| damaged("Could not sign", e))
+        Ok(out)
     }
 
     /// Separate signature for a file, armored or binary.
-    pub fn sign_detached(&self, data: &[u8], signer: &str, pass: &str, armored: bool) -> Res<Vec<u8>> {
-        let sig = self.sign_over(data, false, signer, pass)?;
-        if armored { sig.to_armored_bytes(armor()) } else { sig.to_bytes() }.map_err(|e| damaged("Could not sign", e))
+    pub fn sign_detached(&self, data: &[u8], signer: &str, pass: &str, armor: bool) -> Res<Vec<u8>> {
+        self.sign_separately(data, false, &MessageOptions { armor, ..Default::default() }.sign(signer, pass))
+    }
+
+    /// Separate signatures for a file. Those over text stay valid if a program changes the line endings.
+    /// Only the signers, the expiry date and the armor of the options matter.
+    pub fn sign_separately(&self, data: &[u8], text: bool, o: &MessageOptions) -> Res<Vec<u8>> {
+        let sigs = self.sign_over(data, text, o)?;
+        if o.armor { armored(&sigs) } else { encoded(&sigs) }.map_err(|e| damaged("Could not sign", e))
     }
 
     /// Signs text that stays readable.
     pub fn sign_cleartext(&self, text: &str, signer: &str, pass: &str) -> Res<String> {
+        self.sign_readable(text, &MessageOptions::default().sign(signer, pass))
+    }
+
+    pub fn sign_readable(&self, text: &str, o: &MessageOptions) -> Res<String> {
         let norm = cleartext::normalize(text);
-        let sig = self.sign_over(&cleartext::signed_bytes(&norm), true, signer, pass)?;
-        let v6 = sig.signature.version() == pgp::packet::SignatureVersion::V6;
-        let armored = sig.to_armored_string(armor()).map_err(|e| damaged("Could not sign", e))?;
-        Ok(cleartext::format(&norm, (!v6).then_some("SHA512"), &armored))
+        let sigs = self.sign_over(&cleartext::signed_bytes(&norm), true, o)?;
+        let old = sigs.iter().any(|s| s.version() != SignatureVersion::V6);
+        let block = armored(&sigs).map_err(|e| damaged("Could not sign", e))?;
+        Ok(cleartext::format(&norm, old.then_some("SHA512"), &String::from_utf8_lossy(&block)))
     }
 
     // ---- inspect -------------------------------------------------------------------------------------------
@@ -419,7 +529,7 @@ impl Keyring {
     pub fn decrypt(&self, data: &[u8], key_pass: &str, password: &str) -> Res<(Vec<u8>, DecryptResult)> {
         let data = binary(data)?;
         let mut msg = parse(&data)?;
-        let mut w = Walk { out: DecryptResult::default(), from_password: false };
+        let mut w = Walk { out: DecryptResult::default(), opener: None, from_password: false };
         for _ in 0..MAX_DEPTH {
             msg = match msg {
                 Message::Compressed { .. } => msg.decompress().map_err(|e| wrong_password_or(&w, e))?,
@@ -455,6 +565,11 @@ impl Keyring {
             .map(|h| keys::display_safe(&String::from_utf8_lossy(h.file_name())))
             .filter(|n| !n.is_empty());
         if let Message::Signed { reader, .. } = &msg {
+            let from = match &w.opener {
+                Some(f) => Context::Key(self.get(f)?),
+                None if w.out.encrypted => Context::Password,
+                None => Context::Separate,
+            };
             for i in 0..reader.num_signatures().map_err(broken)? {
                 let Some(sig) = reader.signature(i).map_err(broken)? else {
                     return Err(broken("a signature is missing"));
@@ -464,7 +579,7 @@ impl Keyring {
                     Part::Primary => msg.verify_nested_explicit(i, &k.public.primary_key).map(|_| ()),
                     Part::Sub(n) => msg.verify_nested_explicit(i, &k.public.public_subkeys[n].key).map(|_| ()),
                 });
-                w.out.signatures.push(self.judge(sig, who, checked));
+                w.out.signatures.push(self.judge(sig, who, checked, &from));
             }
         }
         Ok((plain, w.out))
@@ -500,6 +615,7 @@ impl Keyring {
                 match private.open(key_pass, p) {
                     Ok(s) => {
                         w.out.decrypted_with = Some(k.fingerprint());
+                        w.opener = Some(k.fingerprint());
                         opener = Some(k);
                         session = Some(s);
                         break;
@@ -546,23 +662,23 @@ impl Keyring {
             ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V1) => {
                 format!("{} (SEIPD v1)", session.sym_algorithm().map_or("unknown cipher".into(), cipher_name))
             }
-            ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V2 { sym_alg, .. }) => {
-                format!("{} with AEAD (SEIPD v2)", cipher_name(*sym_alg))
+            ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V2 { sym_alg, aead, .. }) => {
+                Suite { cipher: *sym_alg, mode: Some(*aead) }.describe()
             }
             // GnuPG's own packet (type 20) is authenticated too, although RFC 9580 does not define it.
-            ProtectedDataConfig::GnupgAead(c) => format!("{} with AEAD (GnuPG OCB)", cipher_name(c.sym_alg)),
+            ProtectedDataConfig::GnupgAead(c) => format!("{} OCB (GnuPG)", cipher_name(c.sym_alg)),
         });
         let used = match &config {
             ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V2 { sym_alg, aead, .. }) => Some((*sym_alg, Some(*aead))),
             _ => session.sym_algorithm().map(|a| (a, None)),
         };
-        if let (Some(k), Some((cipher, mode))) = (opener, used) {
-            if !suite::accepts(&k.public, cipher, mode) {
-                w.out.warnings.push(format!(
-                    "The sender used {} in a way your key does not say it accepts.",
-                    cipher_name(cipher)
-                ));
-            }
+        if let (Some(k), Some((cipher, mode))) = (opener, used)
+            && !suite::accepts(&k.public, cipher, mode)
+        {
+            w.out.warnings.push(format!(
+                "The sender used {} in a way your key does not say it accepts.",
+                cipher_name(cipher)
+            ));
         }
         let ring = TheRing {
             session_keys: vec![session],
@@ -607,7 +723,7 @@ impl Keyring {
                         Part::Sub(n) => s.verify(&k.public.public_subkeys[n].key, data),
                     }
                 });
-                self.judge(s, who, checked)
+                self.judge(s, who, checked, &Context::Separate)
             })
             .collect())
     }
@@ -635,6 +751,7 @@ impl Keyring {
         sig: &Signature,
         who: Option<(&Key, Part)>,
         checked: Option<pgp::errors::Result<()>>,
+        from: &Context,
     ) -> SignatureResult {
         let algorithm = sig.config().map(|c| c.pub_alg);
         let mut r = SignatureResult {
@@ -663,7 +780,8 @@ impl Keyring {
             Err(_) => (SigStatus::Invalid, None),
             Ok(()) => {
                 let (s, d) = policy::judge(sig, &key.public, part);
-                (s, d.map(String::from))
+                let d = d.map(String::from);
+                if s == SigStatus::ValidUnverified { in_context(sig, from) } else { (s, d) }
             }
         };
         if r.status == SigStatus::ValidUnverified && self.verified.contains(&fpr) {
@@ -672,6 +790,147 @@ impl Keyring {
         r.signer_fingerprint = Some(fpr);
         r
     }
+}
+
+/// What an otherwise valid signature is worth where it was found.
+fn in_context(sig: &Signature, from: &Context) -> (SigStatus, Option<String>) {
+    let end = policy::created(sig).unwrap_or(0) + policy::sig_lifetime(sig);
+    let detail = (policy::sig_lifetime(sig) > 0).then(|| format!("It expires on {}.", policy::day(end)));
+    let hashed = || sig.config().into_iter().flat_map(|c| c.hashed_subpackets());
+    let only: Vec<&Fingerprint> = hashed()
+        .filter_map(|s| match &s.data {
+            SubpacketData::IntendedRecipientFingerprint(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    // RFC 9580, section 5.2.3.36: such a signature only counts inside a message encrypted to one of these keys.
+    match from {
+        _ if only.is_empty() => {}
+        Context::Password => {
+            let d = "It names the people it was made for. You used a password, so that could not be checked.";
+            return (SigStatus::ValidUnverified, Some(d.into()));
+        }
+        Context::Key(k)
+            if only.iter().any(|f| {
+                **f == k.public.primary_key.fingerprint()
+                    || k.public.public_subkeys.iter().any(|s| **f == s.key.fingerprint())
+            }) => {}
+        _ => return (SigStatus::OtherRecipient, None),
+    }
+    (SigStatus::ValidUnverified, detail)
+}
+
+fn encoded(sigs: &[Signature]) -> pgp::errors::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for s in sigs {
+        s.to_writer_with_header(&mut out)?;
+    }
+    Ok(out)
+}
+
+fn armored(sigs: &[Signature]) -> pgp::errors::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    pgp::armor::write(&Raw(encoded(sigs)?), pgp::armor::BlockType::Signature, &mut out, None, false)?;
+    Ok(out)
+}
+
+/// Seconds from now until the signatures expire.
+fn signature_life(o: &MessageOptions) -> Res<Option<ExpirationDuration>> {
+    let Some(e) = o.signature_expires else { return Ok(None) };
+    let now = policy::now();
+    if e <= now {
+        return fail(Kind::InvalidInput, "The signature must expire in the future.");
+    }
+    match u32::try_from(e - now) {
+        Ok(s) => Ok(Some(ExpirationDuration::from_secs(NonZero::new(s).expect("later than now")))),
+        Err(_) => fail(Kind::InvalidInput, "The expiry date is too far away."),
+    }
+}
+
+fn subpackets(
+    k: &dyn SigningKey,
+    life: Option<ExpirationDuration>,
+    only: &[Fingerprint],
+) -> pgp::errors::Result<SubpacketConfig> {
+    let mut hashed = vec![
+        Subpacket::critical(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
+        Subpacket::regular(SubpacketData::IssuerFingerprint(k.fingerprint()))?,
+    ];
+    if let Some(l) = life {
+        hashed.push(Subpacket::critical(SubpacketData::SignatureExpirationTime(l))?);
+    }
+    for f in only {
+        let d = SubpacketData::IntendedRecipientFingerprint(f.clone());
+        // Section 5.2.3.36 asks for "critical" in version 6 signatures; GnuPG rejects it in version 4 ones.
+        hashed.push(if k.version() == KeyVersion::V6 { Subpacket::critical(d) } else { Subpacket::regular(d) }?);
+    }
+    let mut unhashed = vec![];
+    if k.version() != KeyVersion::V6 {
+        unhashed.push(Subpacket::regular(SubpacketData::IssuerKeyId(k.legacy_key_id()))?);
+    }
+    Ok(SubpacketConfig::UserDefined { hashed, unhashed })
+}
+
+/// Encrypts finished packets. rPGP's own builder has no place for padding.
+fn seal(
+    inner: Vec<u8>,
+    certs: &[&SignedPublicKey],
+    o: &MessageOptions,
+    suite: Suite,
+    rng: &mut rand::rngs::ThreadRng,
+) -> pgp::errors::Result<Vec<u8>> {
+    let cipher = suite.cipher;
+    let key = cipher.new_session_key(rng);
+    let mut out = Vec::with_capacity(inner.len() + inner.len() / 4096 + 4096 * (certs.len() + 1));
+    macro_rules! to {
+        ($k:expr) => {
+            match suite.mode {
+                Some(_) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng, &key, $k, o.hide_recipients),
+                None => PublicKeyEncryptedSessionKey::from_session_key_v3(rng, &key, cipher, $k, o.hide_recipients),
+            }?
+            .to_writer_with_header(&mut out)?
+        };
+    }
+    for c in certs {
+        for p in policy::encryption_parts(c) {
+            match p {
+                Part::Primary => to!(&c.primary_key),
+                Part::Sub(i) => to!(&c.public_subkeys[i].key),
+            }
+        }
+    }
+    for p in &o.passwords {
+        let p = Password::from(p.as_str());
+        match suite.mode {
+            Some(mode) => {
+                let s2k = StringToKey::new_argon2(&mut *rng, 3, 4, 16);
+                SymKeyEncryptedSessionKey::encrypt_v6(rng, &p, &key, s2k, cipher, mode)
+            }
+            // Argon2 needs a version 6 session-key packet, which SEIPD v1 messages cannot carry.
+            None => {
+                let s2k = StringToKey::new_iterated(&mut *rng, HashAlgorithm::Sha256, 0xff);
+                SymKeyEncryptedSessionKey::encrypt_v4(&p, &key, s2k, cipher)
+            }
+        }?
+        .to_writer_with_header(&mut out)?;
+    }
+    out.extend([0xd2, 0xff]);
+    let start = out.len() + 4;
+    out.extend([0; 4]);
+    if let Some(aead) = suite.mode {
+        let mut salt = [0; 32];
+        rng.fill_bytes(&mut salt);
+        let chunk_size = ChunkSize::C64KiB;
+        SymEncryptedProtectedDataConfig::V2 { sym_alg: cipher, aead, chunk_size, salt }.to_writer(&mut out)?;
+        SymEncryptedProtectedData::encrypt_seipdv2_stream(cipher, aead, chunk_size, key.as_ref(), salt, &inner[..])?
+            .read_to_end(&mut out)?;
+    } else {
+        SymEncryptedProtectedDataConfig::V1.to_writer(&mut out)?;
+        cipher.stream_encryptor(rng, key.as_ref(), &inner[..])?.read_to_end(&mut out)?;
+    }
+    let len = u32::try_from(out.len() - start)?;
+    out[start - 4..start].copy_from_slice(&len.to_be_bytes());
+    Ok(out)
 }
 
 fn nested<T>() -> Res<T> {
@@ -688,5 +947,46 @@ fn wrong_password_or(w: &Walk, e: impl std::fmt::Display) -> Fail {
         wrong_password()
     } else {
         broken(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Someone opens a signed message and encrypts its content, signature included, to someone else.
+    #[test]
+    fn signatures_are_bound_to_their_recipients() {
+        let mut r = Keyring::default();
+        let [alice, bob, carol] = ["Alice", "Bob", "Carol"].map(|n| r.generate("curve25519", n, "", None).unwrap().fingerprint);
+        let cert = |f: &str| &r.get(f).unwrap().public;
+        let mut plain = MessageBuilder::from_bytes("", b"hi".to_vec());
+        let signer = r.signing_key(&alice, "").unwrap();
+        let only = [cert(&bob).primary_key.fingerprint()];
+        plain.sign_with_subpackets(signer.signer(), Password::empty(), hash(), subpackets(signer.signer(), None, &only).unwrap());
+        let inner = plain.to_vec(&mut rand::rng()).unwrap();
+        for (to, password, want) in [
+            (Some(&bob), "", SigStatus::ValidVerified),
+            (Some(&carol), "", SigStatus::OtherRecipient),
+            (None, "word", SigStatus::ValidVerified),
+        ] {
+            let certs: Vec<_> = to.iter().map(|f| cert(f)).collect();
+            let o = MessageOptions {
+                passwords: [password].iter().filter(|p| !p.is_empty()).map(|p| p.to_string()).collect(),
+                ..Default::default()
+            };
+            let m = seal(inner.clone(), &certs, &o, suite::negotiate(&certs), &mut rand::rng()).unwrap();
+            let s = &r.decrypt(&m, "", password).unwrap().1.signatures[0];
+            assert_eq!(s.status, want);
+            assert_eq!(s.detail.is_some(), !password.is_empty());
+        }
+    }
+
+    #[test]
+    fn rounding() {
+        for n in (0..200_000).step_by(37).chain([1 << 30, (1 << 40) + 5]) {
+            let r = rounded(n);
+            assert!(r >= n && (n < 256 || r as f64 <= n as f64 * 1.12) && rounded(r) == r, "{n} {r}");
+        }
     }
 }

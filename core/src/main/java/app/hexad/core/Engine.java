@@ -4,6 +4,7 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -13,18 +14,26 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
 import org.bouncycastle.bcpg.AEADEncDataPacket;
+import org.bouncycastle.bcpg.ArmoredOutputStream;
+import org.bouncycastle.bcpg.CompressionAlgorithmTags;
 import org.bouncycastle.bcpg.HashAlgorithmTags;
 import org.bouncycastle.bcpg.KeyIdentifier;
+import org.bouncycastle.bcpg.S2K;
 import org.bouncycastle.bcpg.SymmetricEncIntegrityPacket;
 import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags;
+import org.bouncycastle.bcpg.sig.IntendedRecipientFingerprint;
+import org.bouncycastle.crypto.CryptoServicesRegistrar;
 import org.bouncycastle.openpgp.IntegrityProtectedInputStream;
 import org.bouncycastle.openpgp.PGPCompressedData;
+import org.bouncycastle.openpgp.PGPCompressedDataGenerator;
 import org.bouncycastle.openpgp.PGPEncryptedData;
+import org.bouncycastle.openpgp.PGPEncryptedDataGenerator;
 import org.bouncycastle.openpgp.PGPEncryptedDataList;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPLiteralData;
@@ -37,16 +46,17 @@ import org.bouncycastle.openpgp.PGPSessionKey;
 import org.bouncycastle.openpgp.PGPSessionKeyEncryptedData;
 import org.bouncycastle.openpgp.PGPSignature;
 import org.bouncycastle.openpgp.PGPSignatureList;
-import org.bouncycastle.openpgp.api.MessageEncryptionMechanism;
-import org.bouncycastle.openpgp.api.OpenPGPCertificate;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate.OpenPGPComponentKey;
+import org.bouncycastle.openpgp.api.OpenPGPCertificate;
 import org.bouncycastle.openpgp.api.OpenPGPDetachedSignatureGenerator;
-import org.bouncycastle.openpgp.api.OpenPGPEncryptionNegotiator;
 import org.bouncycastle.openpgp.api.OpenPGPKey;
 import org.bouncycastle.openpgp.api.OpenPGPMessageGenerator;
 import org.bouncycastle.openpgp.api.OpenPGPMessageOutputStream;
 import org.bouncycastle.openpgp.api.OpenPGPSignature;
 import org.bouncycastle.openpgp.api.SignatureParameters;
+import org.bouncycastle.openpgp.operator.PBEKeyEncryptionMethodGenerator;
+import org.bouncycastle.openpgp.operator.PGPDataEncryptorBuilder;
+import org.bouncycastle.openpgp.operator.PublicKeyKeyEncryptionMethodGenerator;
 
 /** Encrypt, decrypt, sign and verify. Stateless apart from the keyring it reads. */
 public final class Engine {
@@ -73,21 +83,24 @@ public final class Engine {
         return new Safety(!recipients.isEmpty() && weak.isEmpty() && !password, weak, password);
     }
 
-    /**
-     * Encrypts, and signs if {@code signer} is given. With neither recipients nor password, only signs.
-     *
-     * @param fileName recorded inside the encrypted message; may be null
-     */
+    /** The simple form: at most one password and one signer, and everything else as usual. */
     public void encrypt(InputStream in, OutputStream out, List<String> recipients, char[] password,
                         String signer, char[] signerPass, String fileName, boolean armor) throws HexadException {
-        boolean usePassword = password != null && password.length > 0;
-        if (recipients.isEmpty() && !usePassword && signer == null) {
+        MessageOptions o = new MessageOptions().password(password).sign(signer, signerPass);
+        o.recipients.addAll(recipients);
+        o.fileName = fileName;
+        o.armor = armor;
+        encrypt(in, out, o);
+    }
+
+    public void encrypt(InputStream in, OutputStream out, MessageOptions o) throws HexadException {
+        boolean secret = !o.recipients.isEmpty() || !o.passwords.isEmpty();
+        if (!secret && o.signers.isEmpty()) {
             throw new HexadException(HexadException.Kind.INVALID_INPUT, "Choose a recipient or enter a password.");
         }
         try {
-            OpenPGPMessageGenerator gen = Pgp.API.signAndOrEncryptMessage().setArmored(armor);
             List<OpenPGPCertificate> certs = new ArrayList<>();
-            for (String r : new LinkedHashSet<>(recipients)) {
+            for (String r : new LinkedHashSet<>(o.recipients)) {
                 OpenPGPCertificate c = ring.cert(r);
                 KeyInfo info = ring.info(c);
                 if (!info.canEncrypt()) {
@@ -96,32 +109,110 @@ public final class Engine {
                         : info.status().name().toLowerCase(java.util.Locale.ROOT)) + ".");
                 }
                 certs.add(c);
-                for (OpenPGPComponentKey k : Pgp.encryptionKeys(c)) gen.addEncryptionCertificate(k);
             }
-            if (usePassword) gen.addEncryptionPassphrase(password.clone());
-            MessageEncryptionMechanism how = Suite.negotiate(certs).mechanism();
-            gen.setPublicKeyBasedEncryptionNegotiator(new OpenPGPEncryptionNegotiator() {
-                @Override public MessageEncryptionMechanism negotiateEncryption(OpenPGPMessageGenerator g) { return how; }
-            });
-            if (signer != null) {
-                OpenPGPKey.OpenPGPSecretKey k = signingKey(signer, signerPass);
-                gen.addSigningKey(k, Keyring.clonePass(signerPass), sha512());
+            // The content: one literal data packet with its signatures around it.
+            OpenPGPMessageGenerator gen = Pgp.API.signAndOrEncryptMessage().setArmored(false);
+            // Naming the recipients in the signature keeps them from passing it on as if it were meant for others.
+            // It would give hidden ones away, and somebody who only has a password is not among them.
+            boolean bind = !certs.isEmpty() && o.passwords.isEmpty() && !o.hideRecipients;
+            addSigners(o.signers, o.signatureLife(), bind ? certs : List.of(), 0, gen::addSigningKey);
+            int zip = o.compress ? Suite.compression(certs) : CompressionAlgorithmTags.UNCOMPRESSED;
+            if (o.fileName != null) gen.setFileMetadata(new File(new File(o.fileName).getName()));
+
+            OutputStream target = o.armor ? armor(out) : out;
+            if (!secret) {
+                write(gen, in, target, zip);
+            } else {
+                Suite suite = Suite.negotiate(certs);
+                // In the old format a reader cannot tell for sure which password entry is theirs.
+                if (!suite.aead() && o.passwords.size() > 1) {
+                    throw new HexadException(HexadException.Kind.INVALID_INPUT, "Only one password is possible here, because "
+                        + "a recipient's key does not support the newer message format.");
+                }
+                try (OutputStream enc = encryptor(certs, o, suite).open(target, new byte[BUF])) {
+                    Padding padded = new Padding(enc);
+                    // Closing the inner stream only ends its packets.
+                    write(gen, in, new FilterOutputStream(padded) {
+                        @Override public void write(byte[] b, int off, int len) throws IOException { out.write(b, off, len); }
+                        @Override public void close() { }
+                    }, zip);
+                    if (suite.aead() && o.hideSize) padded.finish();
+                }
             }
-            if (fileName != null) gen.setFileMetadata(new File(new File(fileName).getName()));
-            try (OpenPGPMessageOutputStream pgp = gen.open(out)) {
-                copy(in, pgp);
-            }
+            if (o.armor) target.close();
         } catch (PGPException | IOException | RuntimeException e) {
             throw Pgp.wrap("Could not encrypt", e);
         }
     }
 
-    private static SignatureParameters.Callback sha512() {
-        return new SignatureParameters.Callback() {
-            @Override public SignatureParameters apply(SignatureParameters p) {
-                return p.setSignatureHashAlgorithm(HashAlgorithmTags.SHA512);
+    /** Signatures go inside the compressed data. BouncyCastle would put them around it, which fewer programs can read. */
+    private static void write(OpenPGPMessageGenerator gen, InputStream in, OutputStream out, int zip)
+        throws PGPException, IOException {
+        if (zip == CompressionAlgorithmTags.UNCOMPRESSED) {
+            try (OpenPGPMessageOutputStream pgp = gen.open(out)) { copy(in, pgp); }
+        } else {
+            try (OutputStream z = new PGPCompressedDataGenerator(zip).open(out, new byte[BUF])) {
+                write(gen, in, z, CompressionAlgorithmTags.UNCOMPRESSED);
             }
-        };
+        }
+    }
+
+    private static PGPEncryptedDataGenerator encryptor(List<OpenPGPCertificate> certs, MessageOptions o, Suite suite)
+        throws PGPException {
+        PGPDataEncryptorBuilder b = Pgp.IMPL.pgpDataEncryptorBuilder(suite.cipher());
+        if (suite.aead()) {
+            b.setWithAEAD(suite.mode(), 6);
+            b.setUseV6AEAD();
+        } else {
+            b.setWithIntegrityPacket(true);
+        }
+        PGPEncryptedDataGenerator g = new PGPEncryptedDataGenerator(b);
+        g.setForceSessionKey(true);
+        for (OpenPGPCertificate c : certs) {
+            for (OpenPGPComponentKey k : Pgp.encryptionKeys(c)) {
+                PublicKeyKeyEncryptionMethodGenerator m = Pgp.IMPL.publicKeyKeyEncryptionMethodGenerator(k.getPGPPublicKey());
+                m.setUseWildcardRecipient(o.hideRecipients);
+                g.addMethod(m);
+            }
+        }
+        for (char[] p : o.passwords) {
+            // Argon2 needs a version 6 session-key packet, which SEIPD v1 messages cannot carry.
+            PBEKeyEncryptionMethodGenerator m = suite.aead()
+                ? Pgp.IMPL.pbeKeyEncryptionMethodGenerator(p.clone(), S2K.Argon2Params.memoryConstrainedParameters())
+                : Pgp.IMPL.pbeKeyEncryptionMethodGenerator(p.clone());
+            m.setSecureRandom(CryptoServicesRegistrar.getSecureRandom());
+            g.addMethod(m);
+        }
+        return g;
+    }
+
+    private interface Adder {
+        void add(OpenPGPKey.OpenPGPSecretKey key, char[] pass, SignatureParameters.Callback how)
+            throws PGPException;
+    }
+
+    /** {@code type} is a signature type, or 0 to leave the usual one. */
+    private void addSigners(List<MessageOptions.Signer> signers, long life, List<OpenPGPCertificate> only, int type, Adder to)
+        throws HexadException, PGPException {
+        Set<String> seen = new HashSet<>();
+        for (MessageOptions.Signer s : signers) {
+            if (!seen.add(s.fingerprint())) continue;
+            OpenPGPKey.OpenPGPSecretKey key = signingKey(s.fingerprint(), s.passphrase());
+            // Section 5.2.3.36 asks for "critical" in version 6 signatures; GnuPG rejects it in version 4 ones.
+            boolean critical = key.getPGPPublicKey().getVersion() == 6;
+            to.add(key, Keyring.clonePass(s.passphrase()), new SignatureParameters.Callback() {
+                @Override public SignatureParameters apply(SignatureParameters p) {
+                    if (type != 0) p.setSignatureType(type);
+                    return p.setSignatureHashAlgorithm(HashAlgorithmTags.SHA512).setHashedSubpacketsFunction(h -> {
+                        if (life > 0) h.setSignatureExpirationTime(true, life);
+                        for (OpenPGPCertificate c : only) {
+                            h.addIntendedRecipientFingerprint(critical, c.getPrimaryKey().getPGPPublicKey());
+                        }
+                        return h;
+                    });
+                }
+            });
+        }
     }
 
     private OpenPGPKey.OpenPGPSecretKey signingKey(String fingerprint, char[] pass) throws HexadException {
@@ -139,9 +230,19 @@ public final class Engine {
 
     /** Separate signature for a file, armored or binary. */
     public byte[] signDetached(InputStream in, String signer, char[] pass, boolean armor) throws HexadException {
+        MessageOptions o = new MessageOptions().sign(signer, pass);
+        o.armor = armor;
+        return signDetached(in, false, o);
+    }
+
+    /**
+     * Separate signatures for a file. Those over text stay valid if a program changes the line endings.
+     * Only the signers, the expiry date and the armor of the options matter.
+     */
+    public byte[] signDetached(InputStream in, boolean text, MessageOptions o) throws HexadException {
         try {
-            PGPSignature sig = sign(in, signer, pass, PGPSignature.BINARY_DOCUMENT);
-            return armor ? armored(sig).getBytes(StandardCharsets.US_ASCII) : sig.getEncoded();
+            byte[] sigs = encoded(sign(in, o, text ? PGPSignature.CANONICAL_TEXT_DOCUMENT : PGPSignature.BINARY_DOCUMENT));
+            return o.armor ? armored(sigs).getBytes(StandardCharsets.US_ASCII) : sigs;
         } catch (PGPException | IOException | RuntimeException e) {
             throw Pgp.wrap("Could not sign", e);
         }
@@ -149,35 +250,46 @@ public final class Engine {
 
     /** Signs text that stays readable. */
     public String signCleartext(String text, String signer, char[] pass) throws HexadException {
+        return signCleartext(text, new MessageOptions().sign(signer, pass));
+    }
+
+    public String signCleartext(String text, MessageOptions o) throws HexadException {
         try {
             String norm = Cleartext.normalize(text);
-            PGPSignature sig = sign(new ByteArrayInputStream(Cleartext.signedBytes(norm)), signer, pass,
+            List<PGPSignature> sigs = sign(new ByteArrayInputStream(Cleartext.signedBytes(norm)), o,
                 PGPSignature.CANONICAL_TEXT_DOCUMENT);
-            return Cleartext.format(norm, sig.getVersion() >= 6 ? null : "SHA512", armored(sig));
+            boolean old = sigs.stream().anyMatch(s -> s.getVersion() < 6);
+            return Cleartext.format(norm, old ? "SHA512" : null, armored(encoded(sigs)));
         } catch (PGPException | IOException | RuntimeException e) {
             throw Pgp.wrap("Could not sign", e);
         }
     }
 
-    private PGPSignature sign(InputStream in, String signer, char[] pass, int type)
+    private List<PGPSignature> sign(InputStream in, MessageOptions o, int type)
         throws HexadException, PGPException, IOException {
-        OpenPGPKey.OpenPGPSecretKey k = signingKey(signer, pass);
+        if (o.signers.isEmpty()) {
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, "Choose the key to sign with.");
+        }
         OpenPGPDetachedSignatureGenerator g = Pgp.API.createDetachedSignature();
-        g.addSigningKey(k, Keyring.clonePass(pass), new SignatureParameters.Callback() {
-            @Override public SignatureParameters apply(SignatureParameters p) {
-                return p.setSignatureType(type).setSignatureHashAlgorithm(HashAlgorithmTags.SHA512);
-            }
-        });
-        List<OpenPGPSignature.OpenPGPDocumentSignature> sigs = g.sign(new BufferedInputStream(in, BUF));
-        return sigs.get(0).getSignature();
+        addSigners(o.signers, o.signatureLife(), List.of(), type, g::addSigningKey);
+        List<PGPSignature> out = new ArrayList<>();
+        for (OpenPGPSignature.OpenPGPDocumentSignature s : g.sign(new BufferedInputStream(in, BUF))) out.add(s.getSignature());
+        return out;
     }
 
-    private static String armored(PGPSignature sig) throws IOException {
+    private static byte[] encoded(List<PGPSignature> sigs) throws IOException {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        try (org.bouncycastle.bcpg.ArmoredOutputStream ao = org.bouncycastle.bcpg.ArmoredOutputStream.builder()
-                .clearHeaders().enableCRC(false).build(bo)) {
-            sig.encode(ao);
-        }
+        for (PGPSignature s : sigs) s.encode(bo);
+        return bo.toByteArray();
+    }
+
+    private static ArmoredOutputStream armor(OutputStream out) {
+        return ArmoredOutputStream.builder().clearHeaders().enableCRC(false).build(out);
+    }
+
+    private static String armored(byte[] data) throws IOException {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        try (ArmoredOutputStream ao = armor(bo)) { ao.write(data); }
         return bo.toString(StandardCharsets.US_ASCII);
     }
 
@@ -230,7 +342,7 @@ public final class Engine {
             if (!(d instanceof PGPPublicKeyEncryptedData)) continue;
             KeyIdentifier id = ((PGPPublicKeyEncryptedData) d).getKeyIdentifier();
             ids.add(id.isWildcard() ? "hidden recipient" : id.toString());
-            for (Candidate c : candidates(id)) {
+            for (Candidate c : candidates((PGPPublicKeyEncryptedData) d)) {
                 KeyInfo k = ring.info(c.owner);
                 if (!usable.contains(k)) usable.add(k);
             }
@@ -242,14 +354,16 @@ public final class Engine {
 
     private record Candidate(OpenPGPKey owner, OpenPGPKey.OpenPGPSecretKey key) { }
 
-    /** Own secret keys that could open a session key addressed to {@code id}. Expired and revoked ones count. */
-    private List<Candidate> candidates(KeyIdentifier id) {
+    /** Own secret keys that could open a session key. Expired and revoked ones count. */
+    private List<Candidate> candidates(PGPPublicKeyEncryptedData d) {
+        KeyIdentifier id = d.getKeyIdentifier();
         List<Candidate> out = new ArrayList<>();
         for (OpenPGPCertificate c : ring.all()) {
             if (!(c instanceof OpenPGPKey)) continue;
             for (OpenPGPKey.OpenPGPSecretKey k : ((OpenPGPKey) c).getSecretKeys().values()) {
                 if (!k.getPGPPublicKey().isEncryptionKey() || k.getPGPSecretKey().isPrivateKeyEmpty()) continue;
-                if (id.isWildcard() || id.matchesExplicit(k.getKeyIdentifier())) {
+                if (id.isWildcard() ? k.getPGPPublicKey().getAlgorithm() == d.getAlgorithm()
+                    : id.matchesExplicit(k.getKeyIdentifier())) {
                     out.add(new Candidate((OpenPGPKey) c, k));
                 }
             }
@@ -266,6 +380,8 @@ public final class Engine {
         final List<PGPSignature> trailing = new ArrayList<>();
         boolean encrypted;
         boolean postQuantum;
+        /** Whose key opened the message; null if a password did, or it was not encrypted. */
+        OpenPGPKey opener;
         boolean sawLiteral;
         String cipher;
         String decryptedWith;
@@ -413,7 +529,7 @@ public final class Engine {
         for (PGPEncryptedData d : list) {
             if (session != null || !(d instanceof PGPPublicKeyEncryptedData)) continue;
             PGPPublicKeyEncryptedData pk = (PGPPublicKeyEncryptedData) d;
-            for (Candidate c : candidates(pk.getKeyIdentifier())) {
+            for (Candidate c : candidates(pk)) {
                 anyKey = true;
                 try {
                     OpenPGPKey.OpenPGPPrivateKey priv = Pgp.unlock(c.key, keyPass);
@@ -425,6 +541,7 @@ public final class Engine {
                     }
                     w.decryptedWith = Keyring.fpr(c.owner);
                     opener = c.owner;
+                    w.opener = c.owner;
                     break;
                 } catch (HexadException e) {
                     problem = e;
@@ -460,10 +577,11 @@ public final class Engine {
         enc = list.extractSessionKeyEncryptedData(fromPassword);
         try {
             InputStream in = enc.getDataStream(Pgp.IMPL.sessionKeyDataDecryptorFactory(session));
-            w.cipher = Algorithms.cipher(cipherOf(enc, session)) + (gnupgAead ? " with AEAD (GnuPG OCB)"
-                : enc.isAEAD() ? " with AEAD (SEIPD v2)" : " (SEIPD v1)");
+            int mode = modeOf(enc);
+            w.cipher = Algorithms.cipher(cipherOf(enc, session)) + (gnupgAead ? " OCB (GnuPG)"
+                : mode != 0 ? " " + Algorithms.mode(mode) + " (SEIPD v2)" : " (SEIPD v1)");
             w.postQuantum = allPq;
-            if (opener != null && !lists(opener, enc, cipherOf(enc, session))) {
+            if (opener != null && !Suite.accepts(opener, cipherOf(enc, session), mode)) {
                 w.warnings.add("The sender used " + Algorithms.cipher(cipherOf(enc, session))
                     + " in a way your key does not say it accepts.");
             }
@@ -486,17 +604,19 @@ public final class Engine {
         return session.getAlgorithm();
     }
 
-    /** Whether the session key has the length its AES variant needs (RFC 9980, section 4.3.1). */
+    /** Key lengths by cipher number. A wrong password mostly gives a number that is not in here. */
+    private static final int[] KEY_SIZE = {0, 16, 24, 16, 16, 0, 0, 16, 24, 32, 32, 16, 24, 32};
+
+    /** Whether the session key has the length its cipher needs (RFC 9980, section 4.3.1). */
     private static boolean complete(PGPSessionKey s, PGPSessionKeyEncryptedData enc) {
         int c = cipherOf(enc, s);
-        return c < SymmetricKeyAlgorithmTags.AES_128 || c > SymmetricKeyAlgorithmTags.AES_256
-            || s.getKey().length == 16 + 8 * (c - SymmetricKeyAlgorithmTags.AES_128);
+        return c > 0 && c < KEY_SIZE.length && s.getKey().length == KEY_SIZE[c];
     }
 
-    /** Whether a key says it accepts the encryption a message uses (RFC 9580, section 12.2; RFC 9980, section 7.1). */
-    private static boolean lists(OpenPGPCertificate c, PGPSessionKeyEncryptedData enc, int cipher) {
-        return Suite.accepts(c, cipher, enc.getEncData() instanceof SymmetricEncIntegrityPacket s
-            && s.getVersion() == SymmetricEncIntegrityPacket.VERSION_2 ? s.getAeadAlgorithm() : 0);
+    /** The AEAD mode of SEIPD version 2, or 0. */
+    private static int modeOf(PGPSessionKeyEncryptedData enc) {
+        return enc.getEncData() instanceof SymmetricEncIntegrityPacket s
+            && s.getVersion() == SymmetricEncIntegrityPacket.VERSION_2 ? s.getAeadAlgorithm() : 0;
     }
 
     private static void drain(InputStream in) throws IOException {
@@ -554,7 +674,7 @@ public final class Engine {
             for (int i = 0; i < sigs.size(); i++) {
                 PGPSignature s = sigs.get(i);
                 boolean typeOk = !unusable.contains(out.size()) && (requiredType == null || s.getSignatureType() == requiredType);
-                out.add(judge(s, keys.get(i), () -> typeOk && s.verify()));
+                out.add(judge(s, keys.get(i), null, () -> typeOk && s.verify()));
             }
             return out;
         } catch (PGPException | IOException | RuntimeException e) {
@@ -585,12 +705,12 @@ public final class Engine {
         for (PGPSignature s : w.trailing) {
             Integer i = stack.poll();
             if (i == null) {
-                out.add(judge(s, find(s.getKeyIdentifiers()), () -> false));
+                out.add(judge(s, find(s.getKeyIdentifiers()), w, () -> false));
                 continue;
             }
             PGPOnePassSignature o = w.ops.get(i);
             Signer k = w.opsKeys.get(i);
-            out.add(judge(s, k, () -> !w.unusable.contains(o) && o.verify(s)));
+            out.add(judge(s, k, w, () -> !w.unusable.contains(o) && o.verify(s)));
         }
         for (int i : stack) {
             out.add(new SignatureResult(SignatureResult.Status.INVALID, null, "unknown signer", null, null, false,
@@ -598,7 +718,7 @@ public final class Engine {
         }
         for (int i = 0; i < w.prefixed.size(); i++) {
             PGPSignature s = w.prefixed.get(i);
-            out.add(judge(s, w.prefixedKeys.get(i), () -> !w.unusable.contains(s) && s.verify()));
+            out.add(judge(s, w.prefixedKeys.get(i), w, () -> !w.unusable.contains(s) && s.verify()));
         }
         return out;
     }
@@ -615,7 +735,8 @@ public final class Engine {
         return null;
     }
 
-    private SignatureResult judge(PGPSignature s, Signer signer, Check check) {
+    /** {@code w} is the message the signature came in, or null if it is a separate one. */
+    private SignatureResult judge(PGPSignature s, Signer signer, Walk w, Check check) {
         String alg = Algorithms.name(s.getKeyAlgorithm());
         boolean pq = Algorithms.isPostQuantumSignature(s.getKeyAlgorithm());
         Date made = s.getCreationTime();
@@ -631,7 +752,7 @@ public final class Engine {
         SignatureResult.Status st;
         try {
             Rules.checking(s);
-            st = check.run() ? judgePolicy(s, signer, made, detail) : SignatureResult.Status.INVALID;
+            st = check.run() ? judgePolicy(s, signer, made, w, detail) : SignatureResult.Status.INVALID;
         } catch (PGPException | RuntimeException e) {
             st = SignatureResult.Status.INVALID;
             detail[0] = Pgp.reason(e);
@@ -643,7 +764,8 @@ public final class Engine {
     }
 
     /** Rules applied to a signature that is already known to be mathematically correct. */
-    private static SignatureResult.Status judgePolicy(PGPSignature s, Signer signer, Date made, String[] detail)
+    private static SignatureResult.Status judgePolicy(PGPSignature s, Signer signer, Date made, Walk w,
+                                                      String[] detail)
         throws PGPException {
         int keyVersion = signer.key.getVersion();
         boolean pq = Algorithms.isPostQuantumSignature(s.getKeyAlgorithm());
@@ -679,6 +801,18 @@ public final class Engine {
         long life = s.getHashedSubPackets() == null ? 0 : s.getHashedSubPackets().getSignatureExpirationTime();
         if (life > 0 && made.getTime() + life * 1000 <= System.currentTimeMillis()) {
             return SignatureResult.Status.SIGNATURE_EXPIRED;
+        }
+        if (life > 0) detail[0] = "It expires on " + new Date(made.getTime() + life * 1000).toInstant().toString().substring(0, 10) + ".";
+        IntendedRecipientFingerprint[] only = s.getHashedSubPackets() == null ? new IntendedRecipientFingerprint[0]
+            : s.getHashedSubPackets().getIntendedRecipientFingerprints();
+        // RFC 9580, section 5.2.3.36: such a signature only counts inside a message encrypted to one of these keys.
+        if (only.length > 0) {
+            if (w != null && w.encrypted && w.opener == null) {
+                detail[0] = "It names the people it was made for. You used a password, so that could not be checked.";
+            } else if (w == null || w.opener == null || Arrays.stream(only).noneMatch(r -> w.opener.getKeys().stream()
+                .anyMatch(k -> Arrays.equals(k.getPGPPublicKey().getFingerprint(), r.getFingerprint())))) {
+                return SignatureResult.Status.OTHER_RECIPIENT;
+            }
         }
         return SignatureResult.Status.VALID_UNVERIFIED;
     }

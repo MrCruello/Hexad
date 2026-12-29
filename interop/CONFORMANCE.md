@@ -75,7 +75,9 @@ These are the project's own tests, not an independent audit.
 | 9.1, 9.3 to 9.6 | Ed25519, X25519, AES-128, SHA2-256, OCB and uncompressed data are supported | Case `x25519 v6`, `aead ocb aes128`, `ed25519 with sha256` |
 | 11.5.1 | No v6 ECDH key creation | Design |
 | 12.2 | Only ciphers every recipient accepts | Case `recipient lists only aes128`, `recipient lists no cipher suites`, `recipient no aead, lists only old ciphers`, `recipient lists nothing at all` |
-| 12.3 | Compression only if every recipient accepts it | Design: Hexad does not compress |
+| 12.3 | Compression only if every recipient accepts it | `MessageTest.compressionOnlyIfEveryoneAcceptsIt`; off unless asked for |
+| 5.2.3.36, 13.12 | Signatures in encrypted messages name the recipients and do not count for others | `MessageTest.signaturesAreBoundToTheirRecipients`, `signatures_are_bound_to_their_recipients`, case `made for a recipient, but not in an encrypted message` |
+| 5.2.4 | The version of a signature decides how a certified key is hashed, also between key versions | `KeyTest.certifications`, `certifications`, `interop/run.py editing` |
 
 ## RFC 9980
 

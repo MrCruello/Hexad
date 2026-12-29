@@ -1,13 +1,16 @@
 package app.hexad.core;
 
+import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 
 import org.bouncycastle.bcpg.AEADAlgorithmTags;
+import org.bouncycastle.bcpg.CompressionAlgorithmTags;
 import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags;
 import org.bouncycastle.bcpg.sig.Features;
 import org.bouncycastle.bcpg.sig.PreferredAEADCiphersuites;
 import org.bouncycastle.bcpg.sig.PreferredAlgorithms;
-import org.bouncycastle.openpgp.api.MessageEncryptionMechanism;
+import org.bouncycastle.openpgp.PGPSignature;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate.OpenPGPComponentKey;
 
@@ -80,8 +83,18 @@ record Suite(boolean aead, int cipher, int mode) {
         return false;
     }
 
-    MessageEncryptionMechanism mechanism() {
-        return aead ? MessageEncryptionMechanism.aead(cipher, mode) : MessageEncryptionMechanism.integrityProtected(cipher);
+    /** The first compression every recipient accepts, or none (RFC 9580, section 12.3.1). */
+    static int compression(List<OpenPGPCertificate> certs) {
+        for (int a : new int[] {CompressionAlgorithmTags.ZLIB, CompressionAlgorithmTags.ZIP}) {
+            boolean all = true;
+            for (OpenPGPCertificate c : certs) {
+                PGPSignature s = SelfSigs.main(c.getPrimaryKey().getPGPPublicKey(), new Date());
+                int[] p = s == null ? null : s.getHashedSubPackets().getPreferredCompressionAlgorithms();
+                all &= p != null && Arrays.stream(p).anyMatch(x -> x == a);
+            }
+            if (all) return a;
+        }
+        return CompressionAlgorithmTags.UNCOMPRESSED;
     }
 
     String describe() {

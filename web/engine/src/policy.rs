@@ -369,6 +369,8 @@ pub enum SigStatus {
     KeyExpired,
     KeyRevoked,
     SignatureExpired,
+    /// Genuine, but made for other recipients.
+    OtherRecipient,
     Weak,
     Invalid,
 }
@@ -442,4 +444,16 @@ pub fn judge(sig: &Signature, k: &SignedPublicKey, part: Part) -> (SigStatus, Op
         return (SignatureExpired, None);
     }
     (ValidUnverified, None)
+}
+
+/// The date in UTC as YYYY-MM-DD.
+pub fn day(t: u64) -> String {
+    let z = t as i64 / 86_400 + 719_468;
+    let e = z / 146_097;
+    let r = z % 146_097;
+    let y = (r - r / 1460 + r / 36_524 - r / 146_096) / 365;
+    let n = r - (365 * y + y / 4 - y / 100);
+    let m = (5 * n + 2) / 153;
+    let (d, m) = (n - (153 * m + 2) / 5 + 1, if m < 10 { m + 3 } else { m - 9 });
+    format!("{:04}-{m:02}-{d:02}", y + e * 400 + i64::from(m <= 2))
 }

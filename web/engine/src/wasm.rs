@@ -2,7 +2,10 @@
 
 use wasm_bindgen::prelude::*;
 
-use crate::{error::Fail, keys, message};
+use crate::{
+    error::{Fail, Kind},
+    keys, message,
+};
 
 fn err(f: Fail) -> JsValue {
     // The page shows `message` and reacts to `kind`; both cross as one JSON string.
@@ -11,6 +14,11 @@ fn err(f: Fail) -> JsValue {
 
 fn json(v: &impl serde::Serialize) -> String {
     serde_json::to_string(v).expect("plain data")
+}
+
+fn parsed(options: &str) -> Result<message::MessageOptions, JsValue> {
+    serde_json::from_str(options)
+        .map_err(|_| err(Fail { kind: Kind::InvalidInput, message: "The options are not complete.".into() }))
 }
 
 type Out<T> = Result<T, JsValue>;
@@ -172,27 +180,19 @@ impl Keyring {
         self.0.assess(&recipients, password).map(|s| json(&s)).map_err(err)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn encrypt(
-        &self,
-        data: Vec<u8>,
-        recipients: Vec<String>,
-        password: &str,
-        signer: Option<String>,
-        signer_pass: &str,
-        armored: bool,
-    ) -> Out<Vec<u8>> {
-        self.0.encrypt(data, &recipients, password, signer.as_deref(), signer_pass, armored).map_err(err)
+    /// Encrypts and/or signs. `options` is a `MessageOptions` as JSON.
+    pub fn write(&self, data: Vec<u8>, options: &str) -> Out<Vec<u8>> {
+        self.0.write(data, &parsed(options)?).map_err(err)
     }
 
-    #[wasm_bindgen(js_name = signDetached)]
-    pub fn sign_detached(&self, data: &[u8], signer: &str, pass: &str, armored: bool) -> Out<Vec<u8>> {
-        self.0.sign_detached(data, signer, pass, armored).map_err(err)
+    #[wasm_bindgen(js_name = signSeparately)]
+    pub fn sign_separately(&self, data: &[u8], text: bool, options: &str) -> Out<Vec<u8>> {
+        self.0.sign_separately(data, text, &parsed(options)?).map_err(err)
     }
 
-    #[wasm_bindgen(js_name = signCleartext)]
-    pub fn sign_cleartext(&self, text: &str, signer: &str, pass: &str) -> Out<String> {
-        self.0.sign_cleartext(text, signer, pass).map_err(err)
+    #[wasm_bindgen(js_name = signReadable)]
+    pub fn sign_readable(&self, text: &str, options: &str) -> Out<String> {
+        self.0.sign_readable(text, &parsed(options)?).map_err(err)
     }
 
     pub fn inspect(&self, data: &[u8]) -> Out<String> {

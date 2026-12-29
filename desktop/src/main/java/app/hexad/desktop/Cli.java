@@ -27,6 +27,7 @@ import app.hexad.core.KeyProfile;
 import app.hexad.core.KeyStructure;
 import app.hexad.core.Keyring;
 import app.hexad.core.MessageInfo;
+import app.hexad.core.MessageOptions;
 import app.hexad.core.PartType;
 import app.hexad.core.SignatureResult;
 
@@ -70,11 +71,18 @@ final class Cli {
 
           --out FILE               write here instead of to the screen
           --binary                 no text armor
+          --hide-recipients        do not say in the message which keys it is for
+          --compress               compress the content if all recipients accept that
+          --no-padding             do not add random data that hides the exact size
+          --signature-expires DATE the signature counts only until then
+          --text                   for sign: the signature allows for other line endings
           --home DIR               use another keyring folder
           --password               ask for a message password
           --passphrase-file FILE   read the key passphrase from a file instead of asking
           --new-passphrase-file FILE   the new passphrase, for the passphrase command
           --password-file FILE     read the message password from a file instead of asking
+        --to, --sign, --passphrase-file and --password-file can be given more than once. Passphrases belong to the
+        signers in order; the last one serves for the rest.
         """;
 
     private final List<String> pos = new ArrayList<>();
@@ -85,6 +93,10 @@ final class Cli {
     private char[] password;
     private boolean askPassword;
     private String signer;
+    private final List<String> signers = new ArrayList<>();
+    private final List<char[]> keyPasses = new ArrayList<>();
+    private final MessageOptions options = new MessageOptions();
+    private boolean text;
     private File out;
     private boolean binary;
     private Date expires;
@@ -127,11 +139,16 @@ final class Cli {
             switch (a[i]) {
                 case "--home" -> home = new File(value(a, ++i));
                 case "--to" -> to.add(value(a, ++i));
-                case "--sign" -> signer = value(a, ++i);
+                case "--sign" -> signers.add(signer = value(a, ++i));
+                case "--hide-recipients" -> options.hideRecipients = true;
+                case "--compress" -> options.compress = true;
+                case "--no-padding" -> options.hideSize = false;
+                case "--signature-expires" -> options.signatureExpires = date(value(a, ++i));
+                case "--text" -> text = true;
                 case "--out" -> out = new File(value(a, ++i));
-                case "--passphrase-file" -> keyPass = secretFile(value(a, ++i));
+                case "--passphrase-file" -> keyPasses.add(keyPass = secretFile(value(a, ++i)));
                 case "--new-passphrase-file" -> newPass = secretFile(value(a, ++i));
-                case "--password-file" -> password = secretFile(value(a, ++i));
+                case "--password-file" -> options.password(password = secretFile(value(a, ++i)));
                 case "--password" -> askPassword = true;
                 case "--binary" -> binary = true;
                 case "--expires" -> expires = date(value(a, ++i));
@@ -193,6 +210,16 @@ final class Cli {
         return keyPass;
     }
 
+    /** Passphrases that were not given in files are asked for one by one. */
+    private void addSigners(Keyring ring) throws HexadException {
+        for (int i = 0; i < signers.size(); i++) {
+            KeyInfo k = ring.find(signers.get(i));
+            char[] p = keyPasses.isEmpty() ? null : keyPasses.get(Math.min(i, keyPasses.size() - 1));
+            if (p == null && k.passphraseProtected()) p = ask("Passphrase of " + k.name());
+            options.sign(k.fingerprint(), p);
+        }
+    }
+
     /** Asks only if the key is locked. */
     private char[] signerPass(Keyring ring) throws HexadException {
         return signer != null && ring.get(signer).passphraseProtected() ? keyPass() : keyPass;
@@ -223,9 +250,10 @@ final class Cli {
         }
         Keyring ring = new Keyring(home);
         Engine engine = new Engine(ring);
-        if (askPassword && password == null) password = ask("Message password");
+        if (askPassword && password == null) options.password(password = ask("Message password"));
         if (signer != null) signer = ring.find(signer).fingerprint();
-        for (int i = 0; i < to.size(); i++) to.set(i, ring.find(to.get(i)).fingerprint());
+        for (String t : to) options.to(ring.find(t).fingerprint());
+        options.armor = !binary;
         switch (cmd) {
             case "generate" -> {
                 KeyProfile p = KeyProfile.fromId(arg(1, "key type"));
@@ -308,14 +336,15 @@ final class Cli {
                 write(ring.exportSecret(ring.find(arg(1, "key")).fingerprint()).getBytes(StandardCharsets.US_ASCII));
             case "encrypt" -> {
                 File f = new File(arg(1, "file"));
-                char[] pass = signerPass(ring);
+                options.fileName = f.getName();
+                addSigners(ring);
                 // Written beside the target and renamed at the end, so a failure leaves nothing half done.
                 Path part = out == null ? null
                     : Files.createTempFile(out.getAbsoluteFile().getParentFile().toPath(), "hexad", ".part");
                 try {
                     try (InputStream in = new FileInputStream(f);
                          OutputStream o = part == null ? output() : new java.io.BufferedOutputStream(Files.newOutputStream(part))) {
-                        engine.encrypt(in, o, to, password, signer, pass, f.getName(), !binary);
+                        engine.encrypt(in, o, options);
                     }
                     if (part != null) Files.move(part, out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 } finally {
@@ -324,13 +353,17 @@ final class Cli {
             }
             case "decrypt" -> { return decrypt(engine, err); }
             case "sign" -> {
-                String s = signer();
+                signer();
+                addSigners(ring);
                 try (InputStream in = new FileInputStream(arg(1, "file"))) {
-                    write(engine.signDetached(in, s, signerPass(ring), !binary));
+                    write(engine.signDetached(in, text, options));
                 }
             }
-            case "clearsign" -> write(engine.signCleartext(Files.readString(Path.of(arg(1, "file"))), signer(),
-                signerPass(ring)).getBytes(StandardCharsets.UTF_8));
+            case "clearsign" -> {
+                signer();
+                addSigners(ring);
+                write(engine.signCleartext(Files.readString(Path.of(arg(1, "file"))), options).getBytes(StandardCharsets.UTF_8));
+            }
             case "verify" -> {
                 if (pos.size() > 2) {
                     try (InputStream in = new FileInputStream(pos.get(2))) {
@@ -376,6 +409,7 @@ final class Cli {
         if (r.encrypted()) {
             err.println("Encryption: " + r.cipher() + (r.postQuantumEncryption() ? ", post-quantum" : ", classical"));
         }
+        for (String w : r.warnings()) err.println("Warning: " + w);
         if (r.signatures().isEmpty()) {
             err.println("Not signed.");
             return 0;
