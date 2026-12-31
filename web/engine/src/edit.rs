@@ -5,7 +5,7 @@ use std::num::NonZero;
 
 use pgp::{
     composed::{KeyType, SignedKeyDetails, SignedPublicKey, SignedSecretKey, SignedSecretSubKey},
-    crypto::{aead::AeadAlgorithm, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
+    crypto::{aead::AeadAlgorithm, ecc_curve::ECCCurve, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
     packet::{
         Features, KeyFlags, PublicKey, PublicSubkey, RevocationCode, SecretKey, SecretSubkey, Signature, SignatureConfig,
         SignatureType, SignatureVersionSpecific, Subpacket, SubpacketData, UserId,
@@ -39,10 +39,12 @@ pub fn profile(id: &str) -> Res<Profile> {
         "mldsa65" => (6, id, id, "mlkem768"),
         "slhdsa128s" => (6, id, id, "mlkem768"),
         "slhdsa128f" => (6, id, id, "mlkem768"),
-        "curve448" => (6, "ed448", "ed448", "x448"),
-        "curve25519" => (6, "ed25519", "ed25519", "x25519"),
-        "v4-mlkem768" => (4, "ed25519", "ed25519", "mlkem768"),
-        "v4" => (4, "ed25519", "ed25519", "x25519"),
+        "v4-mlkem768" => (4, "p384-sign", "p384-sign", "mlkem768"),
+        "v4-p521" => (4, "p521-sign", "p521-sign", "p521-encrypt"),
+        "v4-p384" => (4, "p384-sign", "p384-sign", "p384-encrypt"),
+        "curve448" | "curve25519" | "v4" => {
+            return fail(Kind::InvalidInput, gone(id) + "Use mldsa87, or v4-p521 or v4-p384 for older programs.");
+        }
         _ => return fail(Kind::InvalidInput, format!("Unknown key type: {id}")),
     };
     // Part names are static, so look the borrowed ones up again.
@@ -55,32 +57,45 @@ pub fn profile(id: &str) -> Res<Profile> {
     })
 }
 
+fn gone(id: &str) -> String {
+    format!("{id} is deprecated since the statement of US agencies of 30 December 2026 and is no longer created. ")
+}
+
 /// (name, label, signs)
 const PARTS: [(&str, &str, bool); 11] = [
     ("mlkem1024", "ML-KEM-1024 + X448", false),
     ("mlkem768", "ML-KEM-768 + X25519", false),
-    ("x448", "X448", false),
-    ("x25519", "X25519", false),
+    ("p521-encrypt", "NIST P-521", false),
+    ("p384-encrypt", "NIST P-384", false),
     ("mldsa87", "ML-DSA-87 + Ed448", true),
     ("mldsa65", "ML-DSA-65 + Ed25519", true),
     ("slhdsa256s", "SLH-DSA-SHAKE-256s", true),
     ("slhdsa128s", "SLH-DSA-SHAKE-128s", true),
     ("slhdsa128f", "SLH-DSA-SHAKE-128f", true),
-    ("ed448", "Ed448", true),
-    ("ed25519", "Ed25519", true),
+    ("p521-sign", "NIST P-521", true),
+    ("p384-sign", "NIST P-384", true),
 ];
 
 /// The library's name for a part type in a key of that version, and whether it signs.
 fn part_type(id: &str, version: KeyVersion) -> Res<(KeyType, bool)> {
+    if ["x448", "x25519", "ed448", "ed25519"].contains(&id) {
+        let instead = "Use a post-quantum type, or for version 4 keys p521-sign, p521-encrypt, p384-sign or p384-encrypt.";
+        return fail(Kind::InvalidInput, gone(id) + instead);
+    }
     let Some((_, label, signs)) = PARTS.iter().find(|p| p.0 == id) else {
         return fail(Kind::InvalidInput, format!("Unknown subkey type: {id}"));
     };
     let v4 = version == KeyVersion::V4;
     let t = match id {
         "mlkem768" => KeyType::MlKem768X25519,
-        // The older forms, because programs that need a version 4 key know only those.
-        "x25519" if v4 => KeyType::ECDH(pgp::crypto::ecc_curve::ECCCurve::Curve25519Legacy),
-        "ed25519" if v4 => KeyType::Ed25519Legacy,
+        // Only for programs that know nothing newer, so version 6 keys do not get them.
+        "p521-encrypt" if v4 => KeyType::ECDH(ECCCurve::P521),
+        "p384-encrypt" if v4 => KeyType::ECDH(ECCCurve::P384),
+        "p521-sign" if v4 => KeyType::ECDSA(ECCCurve::P521),
+        "p384-sign" if v4 => KeyType::ECDSA(ECCCurve::P384),
+        _ if id.starts_with('p') => {
+            return fail(Kind::InvalidInput, format!("{label} is only for version 4 keys. Use a post-quantum type here."));
+        }
         // ML-KEM-768 is the only post-quantum algorithm allowed in a version 4 key (RFC 9980, section 3.5).
         _ if version != KeyVersion::V6 => {
             return fail(
@@ -89,15 +104,11 @@ fn part_type(id: &str, version: KeyVersion) -> Res<(KeyType, bool)> {
             );
         }
         "mlkem1024" => KeyType::MlKem1024X448,
-        "x448" => KeyType::X448,
-        "x25519" => KeyType::X25519,
         "mldsa87" => KeyType::MlDsa87Ed448,
         "mldsa65" => KeyType::MlDsa65Ed25519,
         "slhdsa256s" => KeyType::SlhDsaShake256s,
         "slhdsa128s" => KeyType::SlhDsaShake128s,
-        "slhdsa128f" => KeyType::SlhDsaShake128f,
-        "ed448" => KeyType::Ed448,
-        _ => KeyType::Ed25519,
+        _ => KeyType::SlhDsaShake128f,
     };
     Ok((t, *signs))
 }
@@ -261,7 +272,7 @@ impl Editor {
         // The secret part stays open until everything is signed.
         let mut e = Editor { key, pass: Password::empty(), lock: pass.to_string() };
         // Programs that need a plain version 4 key do not know SEIPD version 2.
-        let v2 = profile_id != "v4";
+        let v2 = p.encryption.starts_with("mlkem");
         let mut flags = KeyFlags::default();
         flags.set_certify(true);
         let mut features = Features::default();

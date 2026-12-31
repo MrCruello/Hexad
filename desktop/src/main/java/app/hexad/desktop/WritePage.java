@@ -47,6 +47,7 @@ final class WritePage extends JPanel implements MainWindow.Page {
     private final JPasswordField password = Ui.secret();
     private final JComboBox<KeyInfo> signer = new JComboBox<>();
     private final JPasswordField signerPass = Ui.secret();
+    private final Ui.Column signerOld = new Ui.Column();
     private final JPanel signerPassField = Ui.field("Passphrase of the signing key", signerPass);
     private final JCheckBox armor = new JCheckBox("Save files as text");
     private final JButton act;
@@ -133,7 +134,7 @@ final class WritePage extends JPanel implements MainWindow.Page {
             side.put(safety);
         }
         if (canSign) {
-            side.put(Ui.field("Sign as", signer)).put(signerPassField);
+            side.put(Ui.field("Sign as", signer)).put(signerOld).put(signerPassField);
         } else {
             side.put(Ui.hint("You need a secret key of your own to sign."));
             if (signOnly) side.put(Ui.row(Ui.button("Go to keys", () -> app.go("Keys"))));
@@ -154,6 +155,10 @@ final class WritePage extends JPanel implements MainWindow.Page {
 
     private void askSignerPass() {
         KeyInfo k = (KeyInfo) signer.getSelectedItem();
+        String old = k == null ? null : k.signingWarning();
+        signerOld.clear();
+        if (old != null) signerOld.put(Ui.note(Ui.Tone.WARN, "Deprecated", old));
+        signerOld.setVisible(old != null);
         signerPassField.setVisible(k != null && k.passphraseProtected());
         more.signers(app.ring.list().stream().filter(KeyInfo::canSign).toList(), k);
         Ui.refresh(side);
@@ -174,7 +179,7 @@ final class WritePage extends JPanel implements MainWindow.Page {
             p.setOpaque(false);
             p.add(c);
             p.add(new javax.swing.JLabel(new HexIcon(18, k.postQuantumEncryption() ? 2 : 0)), BorderLayout.EAST);
-            JTextArea t = Ui.hint(k.shortId() + (k.postQuantumEncryption() ? ", post-quantum" : ", classical")
+            JTextArea t = Ui.hint(k.shortId() + ", " + k.encryptionLabel()
                 + (k.verified() ? "" : ", fingerprint not verified"));
             t.setBorder(javax.swing.BorderFactory.createEmptyBorder(0, 24, 0, 0));
             JButton b = Ui.button("Structure…", () -> structure(k.fingerprint()));
@@ -214,6 +219,7 @@ final class WritePage extends JPanel implements MainWindow.Page {
                     safety.put(Ui.note(Ui.Tone.PLAIN, "Password added", "Anyone who knows or guesses the password can "
                         + "open this, so its strength matters."));
                 }
+                if (s.warning() != null) safety.put(Ui.note(Ui.Tone.WARN, "Deprecated", s.warning()));
             } catch (HexadException e) {
                 safety.put(Ui.note(Ui.Tone.BAD, e.getMessage(), null));
             }

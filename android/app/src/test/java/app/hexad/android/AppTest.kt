@@ -150,7 +150,7 @@ class AppTest {
 
         // Two signers, hidden recipient, a second password and an expiry date.
         ui.runOnIdle {
-            val second = model.ring.generate(KeyProfile.V4, "Second", null, null)
+            val second = model.ring.generate(KeyProfile.V4_P384, "Second", null, null)
             friend.importKeys(model.ring.exportPublic(second.fingerprint()).byteInputStream())
             model.refresh()
             model.encrypt.also[second.fingerprint()] = ""
@@ -242,6 +242,26 @@ class AppTest {
         see("This key was withdrawn")
         shot("5-revoked")
         assertEquals(KeyInfo.Status.REVOKED, model.key(alice.fingerprint())!!.status())
+
+        // A key made by 1.1.0 is flagged, warns and still works.
+        val dir = java.io.File("../../interop/vectors/deprecated")
+        val old = dir.resolve("hexad-v4.asc").inputStream().use { model.ring.importKeys(it) }.single()
+        ui.runOnIdle { model.refresh(); model.selected = old.fingerprint() }
+        see("Create a new key, send it to your contacts")
+        shot("6-deprecated")
+        ui.runOnIdle { model.selected = null }
+        see("${old.shortId()}, not verified, deprecated")
+        page(Page.ENCRYPT)
+        ui.runOnIdle { model.recipients.clear(); model.recipients.add(old.fingerprint()); model.encrypt.signer = old.fingerprint() }
+        see("Encryption to these keys relies on algorithms")
+        see("This key signs with a deprecated algorithm")
+        shot("6b-encrypt")
+        ui.runOnIdle { model.receiveText(dir.resolve("hexad-v4.message.asc").readText()) }
+        field("Passphrase of Old v4", "correct horse")
+        press("Decrypt")
+        see("Ed25519 is deprecated")
+        see("made by 1.1.0")
+        shot("6c-decrypt")
     }
 
     @Test fun nothingLeaksOutOfTheApp() {

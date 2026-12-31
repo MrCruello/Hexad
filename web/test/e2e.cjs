@@ -65,7 +65,7 @@ function jar(args, code = 0) {
 
   await step('starts from file://', async () => { await page.goto(url); await page.getByText('No keys yet').waitFor({ timeout: 30000 }); await shot('1-empty'); });
   await step('create ML-DSA-65 key', () => create('Alice', 'mldsa65', PASS));
-  await step('create classical key without passphrase', () => create('Bob', 'curve25519', null));
+  await step('create classical key without passphrase', () => create('Bob', 'v4-p384', null));
   await shot('2-keys');
 
   await step('keys survive a reload', async () => {
@@ -96,7 +96,7 @@ function jar(args, code = 0) {
     await page.getByText('You marked this fingerprint').waitFor();
     await shot('3-carol');
     fs.writeFileSync(file('carol.fpr'), carol);
-    const frank = jar(['generate', 'v4', 'Frank']).toString().trim();
+    const frank = jar(['generate', 'v4-p521', 'Frank']).toString().trim();
     jar(['export', frank, '--out', file('frank.asc')]);
     await btn('Import').click();
     await dlg.getByLabel('Key text').fill(fs.readFileSync(file('frank.asc'), 'utf8'));
@@ -338,6 +338,53 @@ function jar(args, code = 0) {
     await btn('Import', dlg).click();
     await dlg.waitFor({ state: 'detached' });
     await page.locator('.items button', { hasText: 'Alice' }).waitFor();
+  });
+
+  await step('a key made by 1.1.0 is flagged, warns and still works', async () => {
+    const old = (n) => fs.readFileSync(path.join(root, 'interop/vectors/deprecated', n), 'utf8');
+    const kinds = async () => (await dlg.locator('option').evaluateAll((l) => l.map((o) => o.value))).join(' ');
+    await btn('New key').click();
+    assert.match(await kinds(), /^max mldsa87 slhdsa256s mldsa65 slhdsa128s slhdsa128f v4-mlkem768 v4-p521 v4-p384$/);
+    await btn('Cancel', dlg).click();
+    await btn('Import').click();
+    await dlg.getByLabel('Key text').fill(old('hexad-v4.asc'));
+    await btn('Import', dlg).click();
+    const region = page.getByRole('region', { name: /Old v4/ });
+    await region.getByText('Create a new key, send it to your contacts').waitFor();
+    await region.getByText('Classical, deprecated').waitFor();
+    await page.locator('.items button', { hasText: 'Old v4' }).getByText('Deprecated').waitFor();
+    await shot('8-deprecated');
+    await btn('Subkeys').click();
+    await btn('Add a subkey', dlg).click();
+    await dlg.locator('option').first().waitFor({ state: 'attached' });
+    assert.equal(await kinds(), 'mlkem768 p521-encrypt p384-encrypt p521-sign p384-sign');
+    await btn('Cancel', dlg.last()).click();
+    await btn('Close', dlg).click();
+    await dlg.waitFor({ state: 'detached' });
+    await btn('Structure', region).click();
+    await dlg.getByText('this key relies on Ed25519 and Curve25519').waitFor();
+    assert.equal(await dlg.getByText('deprecated', { exact: true }).count(), 3);
+    await shot('8b-structure');
+    await page.keyboard.press('Escape');
+    await nav('Encrypt');
+    await page.getByLabel('Text to encrypt').fill('to an old key');
+    await page.getByRole('checkbox', { name: /Old v4.*deprecated/ }).check();
+    await page.getByText('Encryption to these keys relies on algorithms').waitFor();
+    await page.getByLabel('Sign as').selectOption({ label: await page.getByLabel('Sign as').locator('option', { hasText: 'Old v4' }).innerText() });
+    await page.getByText('This key signs with a deprecated algorithm').waitFor();
+    await page.getByLabel('Passphrase of the signing key').fill('correct horse');
+    await shot('8c-encrypt');
+    await btn('Encrypt', page.getByRole('main')).click();
+    const m = await page.getByLabel('Result').inputValue();
+    for (const [text, want] of [[old('hexad-v4.message.asc'), 'made by 1.1.0'], [m, 'to an old key']]) {
+      await nav('Decrypt');
+      await page.getByLabel('Message').fill(text);
+      await page.getByLabel(/^Passphrase of Old v4/).fill('correct horse');
+      await btn('Decrypt', page.getByRole('main')).click();
+      await page.getByText('Ed25519 is deprecated: US agencies advise replacing it quickly.').waitFor();
+      assert.equal((await page.locator('.out').innerText()).trim(), want);
+    }
+    await shot('8d-decrypt');
   });
 
   await step('phone layout has no sideways scrolling', async () => {

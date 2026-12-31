@@ -43,6 +43,7 @@ pub struct Part {
     pub algorithm: String,
     pub size: String,
     pub post_quantum: bool,
+    pub deprecated: bool,
     pub created: u64,
     pub expires: Option<u64>,
     pub certifies: bool,
@@ -101,22 +102,6 @@ fn hash_name(h: HashAlgorithm) -> String {
     }
 }
 
-fn curve_name(c: &ECCCurve) -> String {
-    match c {
-        ECCCurve::P256 => "NIST P-256",
-        ECCCurve::P384 => "NIST P-384",
-        ECCCurve::P521 => "NIST P-521",
-        ECCCurve::BrainpoolP256r1 => "Brainpool P256r1",
-        ECCCurve::BrainpoolP384r1 => "Brainpool P384r1",
-        ECCCurve::BrainpoolP512r1 => "Brainpool P512r1",
-        ECCCurve::Curve25519Legacy => "Curve25519",
-        ECCCurve::Ed25519Legacy => "Ed25519",
-        ECCCurve::Secp256k1 => "secp256k1",
-        ECCCurve::Unknown(_) => return format!("curve {}", c.oid_str()),
-    }
-    .into()
-}
-
 /// How strong an algorithm is, in the terms people compare: key length, curve, or NIST security category.
 fn size(k: &impl KeyDetails) -> String {
     use PublicParams::*;
@@ -127,10 +112,10 @@ fn size(k: &impl KeyDetails) -> String {
         X25519(_) | Ed25519(_) => "256 bits".into(),
         X448(_) => "448 bits".into(),
         Ed448(_) => "456 bits".into(),
-        ECDSA(p) => curve_name(&p.curve()),
-        ECDH(p) => curve_name(&p.curve_params.curve()),
-        EdDSALegacy(EddsaLegacyPublicParams::Unsupported { curve, .. }) => curve_name(curve),
-        EdDSALegacy(_) => curve_name(&ECCCurve::Ed25519Legacy),
+        ECDSA(p) => policy::curve_name(&p.curve()),
+        ECDH(p) => policy::curve_name(&p.curve_params.curve()),
+        EdDSALegacy(EddsaLegacyPublicParams::Unsupported { curve, .. }) => policy::curve_name(curve),
+        EdDSALegacy(_) => policy::curve_name(&ECCCurve::Ed25519Legacy),
         RSA(p) => {
             use rsa::traits::PublicKeyParts;
             format!("{} bits", p.key.n().bit_width())
@@ -257,14 +242,14 @@ fn certification(k: &Key, id: &UserId, all: &[Signature], s: &Signature, by: &Ke
 
 fn part(k: &Key, at: At, whole: &str, used: &[At], pq_used: bool, now: u64) -> Part {
     let c = &k.public;
-    let (algorithm, fingerprint, version, created, size, strong) = match at {
+    let (algorithm, fingerprint, version, created, size, strong, old) = match at {
         At::Primary => {
             let p = &c.primary_key;
-            (p.algorithm(), p.fingerprint(), p.version(), p.created_at(), size(p), policy::strong_enough(p))
+            (p.algorithm(), p.fingerprint(), p.version(), p.created_at(), size(p), policy::strong_enough(p), policy::deprecated(p))
         }
         At::Sub(i) => {
             let p = &c.public_subkeys[i].key;
-            (p.algorithm(), p.fingerprint(), p.version(), p.created_at(), size(p), policy::strong_enough(p))
+            (p.algorithm(), p.fingerprint(), p.version(), p.created_at(), size(p), policy::strong_enough(p), policy::deprecated(p))
         }
     };
     let primary = at == At::Primary;
@@ -329,6 +314,7 @@ fn part(k: &Key, at: At, whole: &str, used: &[At], pq_used: bool, now: u64) -> P
         algorithm: policy::algorithm_name(algorithm),
         size,
         post_quantum: policy::is_pq_kem(algorithm) || policy::is_pq_sig(algorithm),
+        deprecated: old.is_some(),
         created: secs(created),
         expires,
         certifies: flags.certify(),
@@ -372,6 +358,7 @@ pub fn describe(k: &Key, verified: bool, known: &[Key]) -> KeyStructure {
         At::Sub(i) => c.public_subkeys[*i].key.algorithm(),
     };
     let pq_used = used.iter().any(|p| policy::is_pq_kem(algorithm(p)));
+    let mut old: Vec<String> = Vec::new();
     let mut parts = Vec::new();
     for at in std::iter::once(At::Primary).chain((0..c.public_subkeys.len()).map(At::Sub)) {
         let x = part(k, at, whole, &used, pq_used, now);
@@ -382,12 +369,24 @@ pub fn describe(k: &Key, verified: bool, known: &[Key]) -> KeyStructure {
         if sig.and_then(|s| s.hash_alg()) == Some(HashAlgorithm::Sha1) {
             problems.push(format!("Part {} still relies on the outdated SHA-1 hash.", &x.fingerprint[..16]));
         }
+        // An encryption part that is passed over in favour of a post-quantum one does no harm.
+        if at == At::Primary || x.status == "VALID" && (x.signs || x.used) {
+            let name = match at {
+                At::Primary => policy::deprecated(&c.primary_key),
+                At::Sub(i) => policy::deprecated(&c.public_subkeys[i].key),
+            };
+            old.extend(name.filter(|n| !old.contains(n)));
+        }
         parts.push(x);
     }
     if whole == "VALID" && used.is_empty() {
         problems.push("Nobody can encrypt to this key: it has no usable part for encryption.".into());
     } else if whole == "VALID" && !pq_used {
         problems.push("Encryption to this key is not safe against quantum computers.".into());
+    }
+
+    if !old.is_empty() {
+        problems.push(policy::deprecation(&old, k.secret.is_some()));
     }
 
     let mut odd = Odd::default();
@@ -401,6 +400,11 @@ pub fn describe(k: &Key, verified: bool, known: &[Key]) -> KeyStructure {
         n => problems.push(format!("{n} signatures claim to come from this key but do not check out. They are ignored.")),
     }
     let mut notes: Vec<String> = Vec::new();
+    if !old.is_empty() && old.iter().all(|n| n == "Ed448" || n == "X448") {
+        notes.push(
+            "The agencies do not name Curve448, but their wording covers it. NIST accepts Ed448 until the end of 2028.".into(),
+        );
+    }
     if names.is_empty() {
         notes.push("The key names nobody.".into());
     }

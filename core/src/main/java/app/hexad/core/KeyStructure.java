@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Collectors;
@@ -52,7 +53,7 @@ public record KeyStructure(
 
     /** {@code status} is VALID, EXPIRED, REVOKED, INVALID or WEAK. */
     public record Part(String fingerprint, int version, String algorithm, String size, boolean postQuantum,
-                       Date created, Date expires, boolean certifies, boolean signs, boolean encrypts, String status,
+                       boolean deprecated, Date created, Date expires, boolean certifies, boolean signs, boolean encrypts, String status,
                        boolean secret, boolean used, String reason, String check) {
         public String purpose() {
             List<String> p = new ArrayList<>();
@@ -87,6 +88,7 @@ public record KeyStructure(
             for (OpenPGPComponentKey k : Pgp.encryptionKeys(c)) used.add(Keyring.fpr(k.getPGPPublicKey()));
         }
         boolean pqUsed = false;
+        Collection<String> old = new LinkedHashSet<>();
         List<Part> parts = new ArrayList<>();
         for (OpenPGPComponentKey k : c.getKeys()) {
             pqUsed |= used.contains(Keyring.fpr(k.getPGPPublicKey())) && Algorithms.isPostQuantumKem(k.getAlgorithm());
@@ -97,6 +99,10 @@ public record KeyStructure(
         for (OpenPGPComponentKey k : all) {
             Part part = part(c, k, whole, main, used, pqUsed, now);
             parts.add(part);
+            // An encryption part that is passed over in favour of a post-quantum one does no harm.
+            if (part.deprecated && (k.isPrimaryKey() || part.status.equals("VALID") && (part.signs || part.used))) {
+                old.add(Algorithms.deprecated(k.getPGPPublicKey()));
+            }
             PGPSignature s = k.isPrimaryKey() ? main : SelfSigs.binding(p, k.getPGPPublicKey(), now);
             if (s != null && Rules.hashBits(s.getHashAlgorithm()) == 160) {
                 problems.add("Part " + part.fingerprint.substring(0, 16) + " still relies on the outdated SHA-1 hash.");
@@ -106,6 +112,11 @@ public record KeyStructure(
             problems.add("Nobody can encrypt to this key: it has no usable part for encryption.");
         } else if (whole == KeyInfo.Status.VALID && !pqUsed) {
             problems.add("Encryption to this key is not safe against quantum computers.");
+        }
+
+        if (!old.isEmpty()) problems.add(Algorithms.deprecation(old, c instanceof OpenPGPKey));
+        if (!old.isEmpty() && List.of("Ed448", "X448").containsAll(old)) {
+            notes.add("The agencies do not name Curve448, but their wording covers it. NIST accepts Ed448 until the end of 2028.");
         }
 
         int[] odd = new int[2];
@@ -201,7 +212,7 @@ public record KeyStructure(
             secret = x != null && !x.getPGPSecretKey().isPrivateKeyEmpty();
         }
         return new Part(fpr, pub.getVersion(), Algorithms.name(pub.getAlgorithm()), size(pub),
-            Algorithms.isPostQuantum(pub.getAlgorithm()), pub.getCreationTime(), expires,
+            Algorithms.isPostQuantum(pub.getAlgorithm()), Algorithms.deprecated(pub) != null, pub.getCreationTime(), expires,
             (flags & KeyFlags.CERTIFY_OTHER) != 0, (flags & KeyFlags.SIGN_DATA) != 0, encrypts, status, secret, isUsed,
             reason, check);
     }
@@ -335,7 +346,7 @@ public record KeyStructure(
             b.append(x == parts.get(0) ? "Primary key" : "Subkey").append(x.used ? " *" : "").append('\n');
             b.append("  ").append(KeyInfo.pretty(x.fingerprint)).append('\n');
             b.append("  ").append(x.algorithm).append(", ").append(x.size).append(", ")
-                .append(x.postQuantum ? "post-quantum" : "classical").append(", version ").append(x.version).append('\n');
+                .append(x.postQuantum ? "post-quantum" : "classical").append(x.deprecated ? ", deprecated" : "").append(", version ").append(x.version).append('\n');
             b.append("  Created ").append(day(x.created)).append(", ")
                 .append(x.expires == null ? "never expires" : "expires " + day(x.expires)).append(", ")
                 .append(x.status.toLowerCase(Locale.ROOT)).append('\n');

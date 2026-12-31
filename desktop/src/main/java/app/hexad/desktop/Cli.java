@@ -38,8 +38,8 @@ final class Cli {
 
           generate TYPE "NAME <EMAIL>"       create a key; --expires DATE. TYPE, strongest first:
                                              max, mldsa87 (recommended), slhdsa256s, mldsa65, slhdsa128s, slhdsa128f;
-                                             not safe against quantum computers: curve448, curve25519;
-                                             for old programs: v4-mlkem768, v4
+                                             for old programs: v4-mlkem768, and without protection against
+                                             quantum computers: v4-p521, v4-p384
           import FILE                        add keys
           list                               show the keyring
           export KEY                         write the public key
@@ -57,8 +57,9 @@ final class Cli {
           add-name KEY NAME                  add a name; --main shows it first
           revoke-name KEY NAME               withdraw a name
           add-subkey KEY PART                add a subkey; --expires DATE, --replaces SUBKEY. PART:
-                                             mlkem1024, mlkem768, x448, x25519 for encryption;
-                                             mldsa87, mldsa65, slhdsa256s, slhdsa128s, slhdsa128f, ed448, ed25519
+                                             mlkem1024, mlkem768 for encryption;
+                                             mldsa87, mldsa65, slhdsa256s, slhdsa128s, slhdsa128f for signing;
+                                             version 4 keys only: p521-encrypt, p384-encrypt, p521-sign, p384-sign
           revoke-subkey KEY SUBKEY           withdraw a subkey; --compromised, --reason TEXT
           expiry KEY DATE|never              set when the key expires; --subkey SUBKEY for one part only
           revocation-certificate KEY         write a file that revokes the key when it is imported
@@ -129,7 +130,7 @@ final class Cli {
         } catch (IOException e) {
             err.println("Could not read or write a file: " + e.getMessage());
         } catch (IllegalArgumentException e) {
-            err.println(e.getMessage() + "\n\n" + HELP);
+            err.println(HELP + "\n" + e.getMessage()); // Last, so that it is still on the screen.
         }
         return 2;
     }
@@ -211,9 +212,10 @@ final class Cli {
     }
 
     /** Passphrases that were not given in files are asked for one by one. */
-    private void addSigners(Keyring ring) throws HexadException {
+    private void addSigners(Keyring ring, PrintStream err) throws HexadException {
         for (int i = 0; i < signers.size(); i++) {
             KeyInfo k = ring.find(signers.get(i));
+            if (k.signingWarning() != null) err.println("Warning: " + k.name() + ". " + k.signingWarning());
             char[] p = keyPasses.isEmpty() ? null : keyPasses.get(Math.min(i, keyPasses.size() - 1));
             if (p == null && k.passphraseProtected()) p = ask("Passphrase of " + k.name());
             options.sign(k.fingerprint(), p);
@@ -328,7 +330,7 @@ final class Cli {
                 for (KeyInfo k : ring.list()) {
                     System.out.println(k.fingerprint() + "  " + (k.secret() ? "secret" : "public") + "  "
                         + k.status().name().toLowerCase(java.util.Locale.ROOT) + "  "
-                        + (k.postQuantum() ? "post-quantum" : "classical") + "  " + k.name());
+                        + (k.postQuantum() ? "post-quantum" : "classical") + (k.deprecated() ? ", deprecated" : "") + "  " + k.name());
                 }
             }
             case "export" -> write(ring.exportPublic(ring.find(arg(1, "key")).fingerprint()).getBytes(StandardCharsets.US_ASCII));
@@ -337,7 +339,9 @@ final class Cli {
             case "encrypt" -> {
                 File f = new File(arg(1, "file"));
                 options.fileName = f.getName();
-                addSigners(ring);
+                addSigners(ring, err);
+                String old = engine.assess(options.recipients, !options.passwords.isEmpty()).warning();
+                if (old != null) err.println("Warning: " + old);
                 // Written beside the target and renamed at the end, so a failure leaves nothing half done.
                 Path part = out == null ? null
                     : Files.createTempFile(out.getAbsoluteFile().getParentFile().toPath(), "hexad", ".part");
@@ -354,14 +358,14 @@ final class Cli {
             case "decrypt" -> { return decrypt(engine, err); }
             case "sign" -> {
                 signer();
-                addSigners(ring);
+                addSigners(ring, err);
                 try (InputStream in = new FileInputStream(arg(1, "file"))) {
                     write(engine.signDetached(in, text, options));
                 }
             }
             case "clearsign" -> {
                 signer();
-                addSigners(ring);
+                addSigners(ring, err);
                 write(engine.signCleartext(Files.readString(Path.of(arg(1, "file"))), options).getBytes(StandardCharsets.UTF_8));
             }
             case "verify" -> {

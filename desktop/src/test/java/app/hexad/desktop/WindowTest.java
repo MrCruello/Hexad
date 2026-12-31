@@ -157,7 +157,7 @@ class WindowTest {
 
         // A key whose name tries to be markup must show up as plain text.
         Keyring other = new Keyring(dir.resolve("other").toFile());
-        KeyInfo eve = other.generate(app.hexad.core.KeyProfile.CURVE25519, "<html><b>Bob</b> <bob@example.org>", null, null);
+        KeyInfo eve = other.generate(app.hexad.core.KeyProfile.V4_P384, "<html><b>Bob</b> <bob@example.org>", null, null);
         click("Import…");
         type("Key text", other.exportPublic(eve.fingerprint()));
         click("Import");
@@ -166,7 +166,7 @@ class WindowTest {
             && l.getText().startsWith("<html><b>Bob") && l.getClientProperty("html") == null);
         click("Mark as verified");
         shot("3-keys");
-        KeyInfo bob = ring.generate(app.hexad.core.KeyProfile.CURVE448, "Bobby", null, null);
+        KeyInfo bob = ring.generate(app.hexad.core.KeyProfile.V4_P521, "Bobby", null, null);
         assertTrue(ring.get(eve.fingerprint()).verified());
 
         click("Encrypt");
@@ -379,6 +379,43 @@ class WindowTest {
         click("Delete");
         noDialog();
         assertFalse(ring.list().stream().anyMatch(k -> k.name().startsWith("Alice")));
+
+        // A key made by 1.1.0 is flagged, warns and still works.
+        Path old = Path.of("../interop/vectors/deprecated");
+        click("Import…");
+        type("Key text", Files.readString(old.resolve("hexad-v4.asc")));
+        click("Import");
+        noDialog();
+        select("Old v4");
+        see("Create a new key, send it to your contacts");
+        shot("9-deprecated");
+        click("Structure…");
+        await("badge", c -> c instanceof javax.swing.JLabel l && "deprecated".equals(l.getText()));
+        see("this key relies on Ed25519 and Curve25519");
+        shot("9b-structure");
+        click("Close");
+        noDialog();
+        edt(() -> { w.go("Encrypt"); return null; });
+        click("Text");
+        click("Old v4");
+        see("Encryption to these keys relies on algorithms");
+        edt(() -> {
+            javax.swing.JComboBox<?> c = (javax.swing.JComboBox<?>) find(w, x -> x instanceof javax.swing.JComboBox);
+            for (int i = 0; i < c.getItemCount(); i++) {
+                if (c.getItemAt(i) instanceof KeyInfo k && k.name().equals("Old v4")) c.setSelectedIndex(i);
+            }
+            return null;
+        });
+        see("This key signs with a deprecated algorithm");
+        shot("9c-encrypt");
+        edt(() -> { w.go("Decrypt"); return null; });
+        click("Text");
+        type("Message", Files.readString(old.resolve("hexad-v4.message.asc")));
+        type("Passphrase of Old v4", "correct horse");
+        action("Decrypt");
+        see("Ed25519 is deprecated");
+        see("made by 1.1.0");
+        shot("9d-decrypt");
         edt(() -> { w.dispose(); return null; });
     }
 

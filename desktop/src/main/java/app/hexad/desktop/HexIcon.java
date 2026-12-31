@@ -31,10 +31,10 @@ final class HexIcon implements Icon {
 
     static String describe(KeyInfo k) {
         if (k.status() != KeyInfo.Status.VALID) return status(k);
-        if (k.postQuantum()) return "Post-quantum";
-        if (k.postQuantumEncryption()) return "Post-quantum encryption, classical signatures";
-        if (k.postQuantumSigning()) return "Classical encryption, post-quantum signatures";
-        return "Classical";
+        String pq = k.postQuantum() ? "Post-quantum"
+            : k.postQuantumEncryption() ? "Post-quantum encryption, classical signatures"
+            : k.postQuantumSigning() ? "Classical encryption, post-quantum signatures" : "Classical";
+        return k.deprecated() ? pq + ", deprecated" : pq;
     }
 
     static String status(KeyInfo k) {

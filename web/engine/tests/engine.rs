@@ -18,7 +18,7 @@ fn enc(r: &Keyring, text: &str, to: &[&KeyInfo], pw: &str, signer: Option<&KeyIn
 
 fn round_trip(profile: &str) {
     let v4 = profile.starts_with("v4");
-    let pq = !matches!(profile, "curve25519" | "curve448" | "v4");
+    let pq = !matches!(profile, "v4-p384" | "v4-p521");
     let (mut a, mut b) = (Keyring::default(), Keyring::default());
     let alice = a.generate(profile, "Alice <alice@example.org>", PASS, None).unwrap();
     assert_eq!((alice.version, alice.status), (if v4 { 4 } else { 6 }, "VALID"));
@@ -38,7 +38,7 @@ fn round_trip(profile: &str) {
     let (out, d) = a.decrypt(&m, PASS, "").unwrap();
     assert_eq!(out, "Grüße\n".as_bytes());
     assert_eq!(d.post_quantum_encryption, pq);
-    assert_eq!(d.cipher.as_deref(), Some(if profile == "v4" { "AES-256 (SEIPD v1)" } else { "AES-256 OCB (SEIPD v2)" }));
+    assert_eq!(d.cipher.as_deref(), Some(if !pq { "AES-256 (SEIPD v1)" } else { "AES-256 OCB (SEIPD v2)" }));
     assert!(d.warnings.is_empty(), "{:?}", d.warnings);
     assert_eq!(d.signatures[0].status, ValidVerified, "{d:?}");
 
@@ -61,10 +61,9 @@ fn round_trip(profile: &str) {
 #[test] fn round_trip_slhdsa128s() { round_trip("slhdsa128s") }
 #[test] fn round_trip_slhdsa128f() { round_trip("slhdsa128f") }
 #[test] fn round_trip_slhdsa256s() { round_trip("slhdsa256s") }
-#[test] fn round_trip_curve25519() { round_trip("curve25519") }
+#[test] fn round_trip_v4_p384() { round_trip("v4-p384") }
 #[test] fn round_trip_max() { round_trip("max") }
-#[test] fn round_trip_curve448() { round_trip("curve448") }
-#[test] fn round_trip_v4() { round_trip("v4") }
+#[test] fn round_trip_v4_p521() { round_trip("v4-p521") }
 #[test] fn round_trip_v4_mlkem768() { round_trip("v4-mlkem768") }
 
 #[test]
@@ -72,7 +71,7 @@ fn password_and_mixed_recipients() {
     let mut a = Keyring::default();
     let b = Keyring::default();
     let pq = a.generate("mldsa65", "PQ", PASS, None).unwrap();
-    let ec = a.generate("curve25519", "Classic", PASS, None).unwrap();
+    let ec = a.generate("v4-p384", "Classic", PASS, None).unwrap();
     let s = a.assess(&[pq.fingerprint.clone(), ec.fingerprint.clone()], false).unwrap();
     assert!(!s.post_quantum && s.weak_recipients == ["Classic"]);
     assert!(!a.assess(&[pq.fingerprint.clone()], true).unwrap().post_quantum);
@@ -177,7 +176,7 @@ fn expiry_and_revocation() {
 #[test]
 fn compromise_invalidates_old_signatures() {
     let mut a = Keyring::default();
-    let k = a.generate("curve25519", "A", PASS, None).unwrap();
+    let k = a.generate("v4-p384", "A", PASS, None).unwrap();
     let sig = a.sign_detached(b"f", &k.fingerprint, PASS, true).unwrap();
     a.revoke(&k.fingerprint, PASS, true, "stolen").unwrap();
     assert_eq!(a.verify_detached(b"f", &sig).unwrap()[0].status, KeyRevoked);
@@ -186,7 +185,7 @@ fn compromise_invalidates_old_signatures() {
 #[test]
 fn expired_key_is_refused() {
     let mut a = Keyring::default();
-    let k = a.generate("curve25519", "A", "", Some(now() + 1)).unwrap();
+    let k = a.generate("v4-p384", "A", "", Some(now() + 1)).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let i = a.info(&k.fingerprint).unwrap();
     assert!(i.status == "EXPIRED" && !i.can_encrypt && !i.can_sign);
@@ -216,7 +215,7 @@ fn passphrase_change_and_backup() {
 #[test]
 fn cleartext_spoofing_is_rejected() {
     let mut a = Keyring::default();
-    let k = a.generate("curve25519", "A", "", None).unwrap();
+    let k = a.generate("v4-p384", "A", "", None).unwrap();
     let c = a.sign_cleartext("hello", &k.fingerprint, "").unwrap();
     assert!(a.verify_cleartext(&c.replacen("MESSAGE-----\n", "MESSAGE-----\nPay Mallory 100\n", 1)).is_err());
     assert_eq!(a.verify_cleartext(&format!("Pay Mallory\n{c}\nmore")).unwrap().0, "hello");
@@ -228,9 +227,9 @@ fn cleartext_spoofing_is_rejected() {
 fn stolen_signing_subkey_is_not_accepted() {
     use pgp::{composed::*, crypto::hash::HashAlgorithm, packet::*, types::{KeyDetails, Password, Timestamp}};
     let mut a = Keyring::default();
-    let alice = a.generate("curve25519", "Alice", "", None).unwrap();
+    let alice = a.generate("mldsa65", "Alice", "", None).unwrap();
     let sig = a.sign_detached(b"idea", &alice.fingerprint, "", false).unwrap();
-    let mallory = a.generate("curve25519", "Mallory", "", None).unwrap();
+    let mallory = a.generate("mldsa65", "Mallory", "", None).unwrap();
     let m = a.get(&mallory.fingerprint).unwrap().secret.clone().unwrap();
     let mut stolen = a.get(&alice.fingerprint).unwrap().public.public_subkeys[0].clone();
     for back in [false, true] {
@@ -297,7 +296,7 @@ fn weak_hash_is_flagged() {
 #[test]
 fn text_around_armor_is_ignored() {
     let mut a = Keyring::default();
-    let k = a.generate("curve25519", "Ä", "", None).unwrap();
+    let k = a.generate("v4-p384", "Ä", "", None).unwrap();
     let m = String::from_utf8(enc(&a, "hi", &[&k], "", None)).unwrap();
     for t in [format!("Élan\n\n{m}\nbye"), format!("\u{feff}{m}"), m.replace('\n', "\r\n")] {
         assert_eq!(a.decrypt(t.as_bytes(), "", "").unwrap().0, b"hi");
@@ -308,7 +307,7 @@ fn text_around_armor_is_ignored() {
 #[test]
 fn deceptive_names_are_made_visible() {
     let mut a = Keyring::default();
-    let k = a.generate("curve25519", "Alice\u{202e}gro.elpmaxe\n\u{200b}", "", None).unwrap();
+    let k = a.generate("v4-p384", "Alice\u{202e}gro.elpmaxe\n\u{200b}", "", None).unwrap();
     assert_eq!(k.name(), "Alice\u{fffd}gro.elpmaxe\u{fffd}\u{fffd}");
 }
 
@@ -320,7 +319,7 @@ fn last(r: &Keyring, fpr: &str) -> String {
 fn several_signers_and_expiry() {
     let (mut a, mut b) = (Keyring::default(), Keyring::default());
     let new = a.generate("mldsa65", "Alice", PASS, None).unwrap().fingerprint;
-    let old = a.generate("v4", "Alice old", "other", None).unwrap().fingerprint;
+    let old = a.generate("v4-p521", "Alice old", "other", None).unwrap().fingerprint;
     let bob = b.generate("mldsa65", "Bob", PASS, None).unwrap().fingerprint;
     a.import(b.export_public(&bob).unwrap().as_bytes()).unwrap();
     for f in [&new, &old] {
@@ -347,7 +346,7 @@ fn several_signers_and_expiry() {
 fn hidden_recipients_passwords_padding_and_compression() {
     let mut a = Keyring::default();
     let new = a.generate("mldsa65", "New", PASS, None).unwrap().fingerprint;
-    let old = a.generate("v4", "Old", "other", None).unwrap().fingerprint;
+    let old = a.generate("v4-p521", "Old", "other", None).unwrap().fingerprint;
     let none = Keyring::default();
     let mut o = MessageOptions { recipients: vec![new.clone(), old.clone()], hide_recipients: true, ..Default::default() };
     o.passwords = vec!["one".into()];
@@ -399,7 +398,7 @@ fn used_matches_reality(r: &Keyring, fpr: &str) {
 
 #[test]
 fn names_and_expiry() {
-    for profile in ["mldsa65", "v4"] {
+    for profile in ["mldsa65", "v4-p521"] {
         let mut a = Keyring::default();
         let f = a.generate(profile, "One", PASS, Some(now() + 30 * DAY)).unwrap().fingerprint;
         assert_eq!(a.add_name(&f, PASS, "Two", false).unwrap().user_ids, ["One", "Two"]);
@@ -422,11 +421,11 @@ fn names_and_expiry() {
 #[test]
 fn subkeys_can_be_added_replaced_and_revoked() {
     let (mut a, mut b) = (Keyring::default(), Keyring::default());
-    let f = a.generate("v4", "Old", PASS, None).unwrap().fingerprint;
+    let f = a.generate("v4-p521", "Old", PASS, None).unwrap().fingerprint;
     b.import(a.export_secret(&f).unwrap().as_bytes()).unwrap();
     let old = last(&a, &f);
     let before = a.encrypt(b"hi".to_vec(), &[f.clone()], "", None, "", true).unwrap();
-    for t in ["mldsa65", "mlkem1024", "x448"] {
+    for t in ["mldsa65", "mlkem1024"] {
         assert!(a.add_subkey(&f, PASS, t, None, None).unwrap_err().message.contains("does not allow"));
     }
     assert!(a.add_subkey(&f, PASS, "mlkem768", None, None).unwrap().post_quantum_encryption);
@@ -453,8 +452,58 @@ fn subkeys_can_be_added_replaced_and_revoked() {
 }
 
 #[test]
+fn deprecated_types_are_not_created() {
+    let mut a = Keyring::default();
+    for t in ["curve25519", "curve448", "v4"] {
+        assert!(a.generate(t, "A", PASS, None).unwrap_err().message.contains("deprecated"));
+    }
+    let new = a.generate("mldsa65", "New", PASS, None).unwrap().fingerprint;
+    let old = a.generate("v4-p384", "Old", PASS, None).unwrap().fingerprint;
+    for f in [&new, &old] {
+        for t in ["x25519", "x448", "ed25519", "ed448"] {
+            assert!(a.add_subkey(f, PASS, t, None, None).unwrap_err().message.contains("deprecated"));
+        }
+    }
+    for t in ["p521-sign", "p384-sign", "p521-encrypt", "p384-encrypt"] {
+        assert!(a.add_subkey(&new, PASS, t, None, None).unwrap_err().message.contains("only for version 4"));
+        let k = a.add_subkey(&old, PASS, t, None, None).unwrap();
+        assert!(!k.deprecated_encryption && !k.deprecated_signing);
+    }
+    used_matches_reality(&a, &old);
+}
+
+/// Keys and messages made by Hexad 1.1.0 keep working and say what is wrong with them.
+#[test]
+fn deprecated_keys_keep_working() {
+    for t in ["curve25519", "curve448", "v4", "v4-mlkem768"] {
+        let read = |f: String| std::fs::read(format!("{}/../../interop/vectors/deprecated/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (mut a, mut b) = (Keyring::default(), Keyring::default());
+        let k = a.import(&read(format!("hexad-{t}.asc"))).unwrap().remove(0);
+        let (f, pq) = (k.fingerprint.clone(), t == "v4-mlkem768");
+        assert!(k.deprecated_signing && k.deprecated_encryption != pq);
+        assert_eq!(a.assess(&[f.clone()], false).unwrap().deprecated_recipients.is_empty(), pq);
+        let (m, d) = a.decrypt(&read(format!("hexad-{t}.message.asc")), PASS, "").unwrap();
+        assert_eq!(m, b"made by 1.1.0\n");
+        let s = &d.signatures[0];
+        assert!(matches!(s.status, ValidVerified | ValidUnverified) && s.deprecated, "{s:?}");
+        assert!(s.detail.as_ref().unwrap().contains("is deprecated"));
+        used_matches_reality(&a, &f);
+        b.import(a.export_public(&f).unwrap().as_bytes()).unwrap();
+        a.add_name(&f, PASS, "Two", true).unwrap();
+        a.set_expiry(&f, PASS, Some(now() + 30 * DAY)).unwrap();
+        // Better subkeys help the messages, but not the identity.
+        let k = a.add_subkey(&f, PASS, "mlkem768", None, None).unwrap();
+        assert!(k.deprecated_signing && !k.deprecated_encryption && k.post_quantum_encryption);
+        used_matches_reality(&a, &f);
+        let cert = a.revocation_certificate(&f, PASS).unwrap();
+        assert_eq!(b.import(cert.as_bytes()).unwrap()[0].status, "REVOKED");
+        assert_eq!(a.revoke(&f, PASS, false, "").unwrap().status, "REVOKED");
+    }
+}
+
+#[test]
 fn revocation_certificate() {
-    for profile in ["mldsa87", "v4"] {
+    for profile in ["mldsa87", "v4-p521"] {
         let (mut a, mut b) = (Keyring::default(), Keyring::default());
         let f = a.generate(profile, "A", PASS, None).unwrap().fingerprint;
         let cert = a.revocation_certificate(&f, PASS).unwrap();
@@ -470,10 +519,10 @@ fn revocation_certificate() {
 
 #[test]
 fn certifications() {
-    for profile in ["mldsa65", "v4"] {
+    for profile in ["mldsa65", "v4-p521"] {
         let (mut a, mut b) = (Keyring::default(), Keyring::default());
         let me = a.generate(profile, "Me", PASS, None).unwrap().fingerprint;
-        let friend = b.generate("curve25519", "Friend", PASS, None).unwrap().fingerprint;
+        let friend = b.generate("v4-p384", "Friend", PASS, None).unwrap().fingerprint;
         a.import(b.export_public(&friend).unwrap().as_bytes()).unwrap();
         b.import(a.export_public(&me).unwrap().as_bytes()).unwrap();
         let count = |r: &Keyring| r.inspect_key(&friend).unwrap().names[0].certifications.len();

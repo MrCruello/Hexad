@@ -74,13 +74,13 @@ final class KeyEditor {
         throws PGPException, IOException, HexadException {
         Date now = new Date(System.currentTimeMillis() / 1000 * 1000);
         char[] lock = pass != null && pass.length > 0 ? pass : null;
-        PGPKeyPair pair = p.primary.make(generator(p.version, now), p.version);
+        PGPKeyPair pair = p.primary.make(generator(p.version, now));
         PGPPublicKey pub = pair.getPublicKey();
         PGPSecretKeyRing ring = new PGPSecretKeyRing(List.of(lock(pair.getPrivateKey(), pub, true, lock)));
         KeyEditor e = new KeyEditor(ring, pair.getPrivateKey(), lock);
         long life = life(pub, expires);
         // Programs that need a plain version 4 key do not know SEIPD version 2.
-        boolean v2 = p != KeyProfile.V4;
+        boolean v2 = p.encryption.postQuantum;
         SelfSigs.Fill main = g -> {
             g.setKeyFlags(true, KeyFlags.CERTIFY_OTHER);
             g.setFeature(false, (byte) (Features.FEATURE_MODIFICATION_DETECTION | (v2 ? Features.FEATURE_SEIPD_V2 : 0)));
@@ -202,10 +202,11 @@ final class KeyEditor {
     void addPart(PartType type, Date when, Date expires) throws PGPException, IOException, HexadException {
         PGPPublicKey p = primary();
         if (!type.allowedIn(p.getVersion())) {
-            throw new HexadException(HexadException.Kind.INVALID_INPUT, "A version " + p.getVersion()
-                + " key cannot hold " + type.label + ": the OpenPGP standard does not allow it.");
+            throw new HexadException(HexadException.Kind.INVALID_INPUT, type.postQuantum
+                ? "A version " + p.getVersion() + " key cannot hold " + type.label + ": the OpenPGP standard does not allow it."
+                : type.label + " is only for version 4 keys. Use a post-quantum type here.");
         }
-        PGPKeyPair pair = type.make(generator(p.getVersion(), when), p.getVersion())
+        PGPKeyPair pair = type.make(generator(p.getVersion(), when))
             .asSubkey(Pgp.IMPL.keyFingerPrintCalculator());
         PGPPublicKey sub = pair.getPublicKey();
         long life = life(sub, expires);

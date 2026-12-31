@@ -57,6 +57,10 @@ pub struct KeyInfo {
     pub can_sign: bool,
     pub post_quantum_encryption: bool,
     pub post_quantum_signing: bool,
+    /// What others encrypt to relies on an algorithm that US agencies advise replacing.
+    pub deprecated_encryption: bool,
+    /// The same for its signatures or its identity.
+    pub deprecated_signing: bool,
     pub verified: bool,
 }
 
@@ -144,6 +148,10 @@ impl Key {
             Part::Primary => k.primary_key.algorithm(),
             Part::Sub(i) => k.public_subkeys[*i].key.algorithm(),
         };
+        let old = |p: &Part| match p {
+            Part::Primary => policy::deprecated(&k.primary_key).is_some(),
+            Part::Sub(i) => policy::deprecated(&k.public_subkeys[*i].key).is_some(),
+        };
         KeyInfo {
             fingerprint: self.fingerprint(),
             version: k.primary_key.version().into(),
@@ -172,6 +180,8 @@ impl Key {
             can_sign: self.secret.is_some() && sign.is_some(),
             post_quantum_encryption: !enc.is_empty() && enc.iter().all(|p| policy::is_pq_kem(algorithm(p))),
             post_quantum_signing: sign.is_some_and(|p| policy::is_pq_sig(algorithm(&p))),
+            deprecated_encryption: enc.iter().any(old),
+            deprecated_signing: old(&Part::Primary) || sign.is_some_and(|p| old(&p)),
             verified,
         }
     }

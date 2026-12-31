@@ -4,7 +4,7 @@ import java.util.Date;
 
 /** Outcome of checking one signature. Only the two VALID states mean the content is authentic. */
 public record SignatureResult(Status status, String signerFingerprint, String signerName, Date created,
-                              String algorithm, boolean postQuantum, String detail) {
+                              String algorithm, boolean postQuantum, boolean deprecated, String detail) {
     public enum Status {
         VALID_VERIFIED("Valid signature from a verified key"),
         VALID_UNVERIFIED("Valid signature, but you have not verified this key's fingerprint"),

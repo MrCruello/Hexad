@@ -123,8 +123,8 @@ final class KeyDialogs {
 
     private static JComponent part(KeyStructure.Part x, boolean primary, boolean forMessage) {
         JPanel p = box(x.used(), primary ? "Primary key" : "Subkey", x.algorithm() + ", " + x.size(),
-            new Ui.Tone[] {x.postQuantum() ? Ui.Tone.GOOD : Ui.Tone.WARN, Ui.Tone.BAD, Ui.Tone.PLAIN},
-            x.postQuantum() ? "post-quantum" : "classical", x.status().equals("VALID") ? null : lower(x.status()),
+            new Ui.Tone[] {x.postQuantum() ? Ui.Tone.GOOD : Ui.Tone.WARN, Ui.Tone.BAD, Ui.Tone.BAD, Ui.Tone.PLAIN},
+            x.postQuantum() ? "post-quantum" : "classical", x.deprecated() ? "deprecated" : null, x.status().equals("VALID") ? null : lower(x.status()),
             x.used() ? forMessage ? "used for this message" : "used for messages" : null);
         DateFormat df = DateFormat.getDateInstance(DateFormat.MEDIUM);
         JTextArea f = Ui.text(KeyInfo.pretty(x.fingerprint()));

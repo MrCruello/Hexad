@@ -134,6 +134,7 @@ private fun Part(p: KeyStructure.Part, title: String, forMessage: Boolean) = Box
     Text("${p.algorithm()}, ${p.size()}")
     Badges {
         Badge(if (p.postQuantum()) Tone.GOOD else Tone.WARN, if (p.postQuantum()) "post-quantum" else "classical")
+        if (p.deprecated()) Badge(Tone.BAD, "deprecated")
         if (p.status() != "VALID") Badge(Tone.BAD, lower(p.status()))
         if (p.used()) Badge(Tone.PLAIN, if (forMessage) "used for this message" else "used for messages")
     }
@@ -311,7 +312,7 @@ fun MoreOptions(model: Model, w: Work, encrypting: Boolean) {
             Heading("Also sign with")
             others.forEach { k ->
                 val f = k.fingerprint()
-                Tick(k.name(), f in w.also, "${k.shortId()}, ${if (k.postQuantumSigning()) "post-quantum" else "classical"}") {
+                Tick(k.name(), f in w.also, "${k.shortId()}, ${k.signingLabel()}") {
                     if (it) w.also[f] = "" else w.also.remove(f)
                 }
                 if (f in w.also && k.passphraseProtected()) Secret("Passphrase of ${k.name()}", w.also[f] ?: "") { w.also[f] = it }

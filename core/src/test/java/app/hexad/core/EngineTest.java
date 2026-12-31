@@ -75,7 +75,7 @@ class EngineTest {
         DecryptResult d = ea.decrypt(in(m), o, PASS, null);
         assertEquals("Grüße\n", o.toString(StandardCharsets.UTF_8));
         assertEquals(p.encryption.postQuantum, d.postQuantumEncryption());
-        assertEquals(p == KeyProfile.V4 ? "AES-256 (SEIPD v1)" : "AES-256 OCB (SEIPD v2)", d.cipher());
+        assertEquals(!p.encryption.postQuantum ? "AES-256 (SEIPD v1)" : "AES-256 OCB (SEIPD v2)", d.cipher());
         assertEquals(List.of(), d.warnings());
         assertEquals(SignatureResult.Status.VALID_VERIFIED, d.signatures().get(0).status());
 
@@ -94,7 +94,7 @@ class EngineTest {
 
     @Test void passwordAndMixedRecipients() throws Exception {
         KeyInfo pq = a.generate(KeyProfile.MLDSA65, "PQ", PASS, null);
-        KeyInfo ec = a.generate(KeyProfile.CURVE25519, "Classic", PASS, null);
+        KeyInfo ec = a.generate(KeyProfile.V4_P384, "Classic", PASS, null);
         Safety s = ea.assess(List.of(pq.fingerprint(), ec.fingerprint()), false);
         assertFalse(s.postQuantum());
         assertEquals(List.of("Classic"), s.weakRecipients());
@@ -202,7 +202,7 @@ class EngineTest {
     }
 
     @Test void compromiseInvalidatesOldSignatures() throws Exception {
-        KeyInfo k = a.generate(KeyProfile.CURVE25519, "A", PASS, null);
+        KeyInfo k = a.generate(KeyProfile.V4_P384, "A", PASS, null);
         byte[] sig = ea.signDetached(in("f"), k.fingerprint(), PASS, true);
         a.revoke(k.fingerprint(), PASS, true, "stolen");
         assertEquals(SignatureResult.Status.KEY_REVOKED, ea.verifyDetached(in("f"), sig).get(0).status());
@@ -230,7 +230,7 @@ class EngineTest {
     }
 
     @Test void cleartextSpoofingIsRejected() throws Exception {
-        KeyInfo k = a.generate(KeyProfile.CURVE25519, "A", null, null);
+        KeyInfo k = a.generate(KeyProfile.V4_P384, "A", null, null);
         String c = ea.signCleartext("hello", k.fingerprint(), null);
         assertThrows(HexadException.class, () -> ea.verifyCleartext(
             c.replaceFirst("MESSAGE-----\n", "MESSAGE-----\nPay Mallory 100\n")));
@@ -239,7 +239,7 @@ class EngineTest {
 
     @Test void deceptiveNamesAreMadeVisible() throws Exception {
         assertEquals("Alice\uFFFDgro.elpmaxe\uFFFD\uFFFD",
-            a.generate(KeyProfile.CURVE25519, "Alice\u202Egro.elpmaxe\n\u200B", null, null).name());
+            a.generate(KeyProfile.V4_P384, "Alice\u202Egro.elpmaxe\n\u200B", null, null).name());
     }
 
     private static SecretKeyPacket secretPacket(OpenPGPKey.OpenPGPSecretKey k) throws Exception {

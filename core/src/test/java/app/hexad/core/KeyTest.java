@@ -6,6 +6,8 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -21,6 +23,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Changing keys, certifying them, and describing how they are built. */
 @Execution(ExecutionMode.CONCURRENT)
@@ -94,7 +97,7 @@ class KeyTest {
         assertEquals("encrypt", s.parts().get(2).purpose());
         assertTrue(s.parts().stream().allMatch(x -> x.status().equals("VALID") && x.secret() && x.expires() == null
             && x.check().contains("SHA-512")), s.describe());
-        assertEquals(p == KeyProfile.V4 ? "AES-256 with a tamper check (SEIPD v1)" : "AES-256 OCB (SEIPD v2)", s.encryption());
+        assertEquals(!p.encryption.postQuantum ? "AES-256 with a tamper check (SEIPD v1)" : "AES-256 OCB (SEIPD v2)", s.encryption());
         assertEquals(p.encryption.postQuantum, s.problems().isEmpty(), s.problems().toString());
         assertEquals("Ann <ann@example.org>", s.name());
         usedMatchesReality(a, ea, f);
@@ -105,7 +108,7 @@ class KeyTest {
         assertTrue(b.list().isEmpty());
     }
 
-    @ParameterizedTest @EnumSource(value = KeyProfile.class, names = {"MLDSA65", "V4"})
+    @ParameterizedTest @EnumSource(value = KeyProfile.class, names = {"MLDSA65", "V4_P521"})
     void namesAndExpiry(KeyProfile p) throws Exception {
         String f = a.generate(p, "One", PASS, new Date(System.currentTimeMillis() + 30 * DAY)).fingerprint();
         assertNotNull(a.get(f).expires());
@@ -129,11 +132,62 @@ class KeyTest {
         opens(ea, encrypt(eb, f));
     }
 
+    @Test void deprecatedTypesAreNotCreated() throws Exception {
+        for (String t : List.of("curve25519", "curve448", "v4")) {
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> KeyProfile.fromId(t)).getMessage().contains("deprecated"));
+        }
+        for (String t : List.of("x25519", "x448", "ed25519", "ed448")) {
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> PartType.fromId(t)).getMessage().contains("deprecated"));
+        }
+        String f = a.generate(KeyProfile.MLDSA65, "New", PASS, null).fingerprint();
+        for (PartType t : List.of(PartType.P521_SIGN, PartType.P384_SIGN, PartType.P521_ENCRYPT, PartType.P384_ENCRYPT)) {
+            assertTrue(refused(() -> a.addSubkey(f, PASS, t, null, null)).getMessage().contains("only for version 4"));
+        }
+        String old = a.generate(KeyProfile.V4_P384, "Old", PASS, null).fingerprint();
+        for (PartType t : List.of(PartType.P521_SIGN, PartType.P384_SIGN, PartType.P521_ENCRYPT, PartType.P384_ENCRYPT)) {
+            assertFalse(a.addSubkey(old, PASS, t, null, null).deprecated());
+        }
+        opens(ea, encrypt(ea, old));
+    }
+
+    /** Keys and messages made by Hexad 1.1.0 keep working and say what is wrong with them. */
+    @ParameterizedTest @ValueSource(strings = {"curve25519", "curve448", "v4", "v4-mlkem768"})
+    void deprecatedKeysKeepWorking(String type) throws Exception {
+        Path dir = VectorTest.DIR.resolve("deprecated");
+        KeyInfo k = a.importKeys(in(Files.readString(dir.resolve("hexad-" + type + ".asc")))).get(0);
+        String f = k.fingerprint();
+        boolean pq = type.equals("v4-mlkem768");
+        assertTrue(k.deprecated() && k.deprecatedSigning() && k.signingWarning() != null && k.deprecation().contains("Create a new key"));
+        assertEquals(!pq, k.deprecatedEncryption());
+        assertEquals(pq ? List.of() : List.of(k.name()), ea.assess(List.of(f), false).deprecatedRecipients());
+        assertEquals(pq, ea.assess(List.of(f), false).warning() == null);
+
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        DecryptResult r = ea.decrypt(in(Files.readString(dir.resolve("hexad-" + type + ".message.asc"))), o, PASS, null);
+        assertEquals("made by 1.1.0\n", o.toString());
+        SignatureResult s = r.signatures().get(0);
+        assertTrue(s.status().isValid() && s.deprecated() && s.detail().contains("is deprecated"), s.toString());
+        opens(ea, encrypt(ea, f));
+
+        KeyInfo pub = b.importKeys(in(a.exportPublic(f))).get(0);
+        assertTrue(pub.deprecation().endsWith("Ask the owner for a new key."));
+        a.addName(f, PASS, "Two", true);
+        a.setExpiry(f, PASS, new Date(System.currentTimeMillis() + 30 * DAY));
+        // Better subkeys help the messages, but not the identity.
+        k = a.addSubkey(f, PASS, PartType.MLKEM768, null, null);
+        assertTrue(k.deprecatedSigning() && !k.deprecatedEncryption() && k.postQuantumEncryption(), k.toString());
+        assertNull(ea.assess(List.of(f), false).warning());
+        opens(ea, encrypt(ea, f));
+        b.importKeys(in(a.revocationCertificate(f, PASS)));
+        assertEquals(KeyInfo.Status.REVOKED, b.get(f).status());
+        assertEquals(KeyInfo.Status.REVOKED, a.revoke(f, PASS, false, "").status());
+    }
+
     @Test void postQuantumPartForAnOldKey() throws Exception {
-        String f = a.generate(KeyProfile.V4, "Old", PASS, null).fingerprint();
+        String f = a.generate(KeyProfile.V4_P521, "Old", PASS, null).fingerprint();
         byte[] before = encrypt(ea, f);
         assertFalse(a.get(f).postQuantumEncryption());
-        for (PartType t : List.of(PartType.MLDSA65, PartType.MLKEM1024, PartType.X448)) {
+        for (PartType t : List.of(PartType.MLDSA65, PartType.MLKEM1024)) {
             assertTrue(refused(() -> a.addSubkey(f, PASS, t, null, null)).getMessage().contains("does not allow"));
         }
         KeyInfo k = a.addSubkey(f, PASS, PartType.MLKEM768, null, null);
@@ -182,7 +236,7 @@ class KeyTest {
         assertTrue(a.inspect(f).problems().toString().contains("Nobody can encrypt"));
     }
 
-    @ParameterizedTest @EnumSource(value = KeyProfile.class, names = {"MLDSA87", "V4"})
+    @ParameterizedTest @EnumSource(value = KeyProfile.class, names = {"MLDSA87", "V4_P521"})
     void revocationCertificate(KeyProfile p) throws Exception {
         String f = a.generate(p, "A", PASS, null).fingerprint();
         String cert = a.revocationCertificate(f, PASS);
@@ -198,10 +252,10 @@ class KeyTest {
         refused(() -> a.addName(f, PASS, "B", false));
     }
 
-    @ParameterizedTest @EnumSource(value = KeyProfile.class, names = {"MLDSA65", "V4"})
+    @ParameterizedTest @EnumSource(value = KeyProfile.class, names = {"MLDSA65", "V4_P521"})
     void certifications(KeyProfile p) throws Exception {
         String me = a.generate(p, "Me", PASS, null).fingerprint();
-        String friend = b.generate(KeyProfile.CURVE25519, "Friend", PASS, null).fingerprint();
+        String friend = b.generate(KeyProfile.V4_P384, "Friend", PASS, null).fingerprint();
         a.importKeys(in(b.exportPublic(friend)));
         a.certify(friend, null, me, PASS, false);
         KeyStructure.Certification c = a.inspect(friend).names().get(0).certifications().get(0);

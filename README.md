@@ -5,8 +5,8 @@ post-quantum algorithms of RFC 9980, and encrypts, decrypts, signs and verifies 
 
 | Version | File | Runs on |
 |---|---|---|
-| Windows | `Hexad-1.1.0-setup.exe` or `Hexad-1.1.0-portable.zip` | Windows 10 and 11, 64 bit. Java is included. |
-| Android | `Hexad-1.1.0.apk` | Android 8 and later |
+| Windows | `Hexad-1.1.1-setup.exe` or `Hexad-1.1.1-portable.zip` | Windows 10 and 11, 64 bit. Java is included. |
+| Android | `Hexad-1.1.1.apk` | Android 8 and later |
 | Browser | `hexad.html` | A current Firefox, Chrome, Edge or Safari. One file, opened from disk. |
 | Java | `hexad.jar` | Any system with Java 17 or later: `java -jar hexad.jar` |
 
@@ -30,13 +30,40 @@ For compatibility there are also:
 
 | Name | Signing | Encryption |
 |---|---|---|
-| `curve448` | Ed448 (classical) | X448 (classical) |
-| `curve25519` | Ed25519 (classical) | X25519 (classical) |
-| `v4-mlkem768`, version 4 | Ed25519 (classical) | ML-KEM-768 + X25519 |
-| `v4`, version 4, works with GnuPG | Ed25519 (classical) | X25519 (classical) |
+| `v4-mlkem768`, version 4 | NIST P-384 (classical) | ML-KEM-768 + X25519 |
+| `v4-p521`, version 4, works with GnuPG | NIST P-521 (classical) | NIST P-521 (classical) |
+| `v4-p384`, version 4, works with GnuPG | NIST P-384 (classical) | NIST P-384 (classical) |
 
 Other version 4 keys (RSA, ECC), such as those from GnuPG, can be imported, used and changed. They can also be given a
 post-quantum encryption subkey.
+
+### Deprecated algorithms
+
+On 30 December 2026 five US agencies (NSA, CISA, NIST, ODNI and ONCD) advised to replace some algorithms at once and
+others quickly. Hexad 1.1.1 follows this:
+
+| Algorithm on its own | In Hexad |
+|---|---|
+| DSA, ElGamal | Refused, as before |
+| Ed25519, X25519, NIST P-256, Brainpool, secp256k1 | Deprecated |
+| Ed448, X448 | Deprecated. The wording covers them, but they are not named, and NIST accepts Ed448 until the end of 2028 |
+| NIST P-384 and P-521, RSA from 2048 bits | Allowed, not safe against quantum computers. NIST deprecates them from 2029 and disallows them from 2033 |
+| Any curve together with ML-KEM or ML-DSA | Allowed: the post-quantum half protects even if the curve breaks |
+
+The reports about the statement name P-256 and Ed25519 as examples. That X25519, Brainpool and secp256k1 belong to the
+same group is this project's reading of the words "prime-field curves other than P-384 and P-521".
+
+Deprecated keys and subkeys are **no longer created**: the types `curve25519`, `curve448` and `v4` are gone. Keys you
+already have **keep working** and are marked "deprecated", with a warning when you sign with them or write to them. If
+you have one, create a new key, send it to your contacts and keep the old one to open old messages. New subkeys alone do
+not repair it, because its identity still rests on the old algorithm.
+
+The agencies did not publish what was found, and no source used here says that these curves are broken. Sources:
+[joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4687735/usg-follow-up-joint-statement-on-post-quantum-cryptography/)
+(it refuses automated access; the wording was taken from reports),
+[NIST timelines](https://csrc.nist.gov/projects/crypto-transitions/timelines),
+[Quantum Computing Report](https://quantumcomputingreport.com/u-s-government-issues-accelerated-pqc-migration-timelines-and-specific-algorithm-warnings-following-frontier-si-lab-disclosures/),
+[Richard Hicks](https://directaccess.richardhicks.com/2026/12/30/nist-pqc-timeline-p256-ad-cs/).
 
 A filled hexagon marks a post-quantum key, a half one a partly post-quantum key, an outline a classical key.
 
@@ -89,6 +116,7 @@ an app's files during an update if its storage was cleared before. Hexad guards 
   project. Have it reviewed before relying on it where lives or livelihoods depend on it.
 - **Other programs need RFC 9980 support** to use the post-quantum keys. Many OpenPGP programs do not have it yet.
   GnuPG uses its own, incompatible post-quantum format.
+- **The browser version does not know the curve Brainpool P-512.** Such keys work in the other versions.
 - **The browser version keeps whole files in memory.** 500 MB worked in testing at about 20 seconds; 1.5 GB was
   refused with a message. Use another version for larger files.
 - **In the browser version all local HTML files may share one storage** (this is so in Chrome). Another HTML file

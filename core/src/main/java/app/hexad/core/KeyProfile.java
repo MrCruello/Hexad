@@ -1,6 +1,9 @@
 package app.hexad.core;
 
-/** Key types offered for creation, strongest first. The last four are for compatibility only. */
+import java.util.List;
+import java.util.Locale;
+
+/** Key types offered for creation, strongest first. The last three are for compatibility only. */
 public enum KeyProfile {
     MAX("max", "Maximum: SLH-DSA-SHAKE-256s, ML-DSA-87 + Ed448 / ML-KEM-1024 + X448",
         "The strongest. Your identity rests on hash functions alone, everyday signing stays fast. Creating it is slow.",
@@ -20,18 +23,15 @@ public enum KeyProfile {
     SLHDSA128F("slhdsa128f", "SLH-DSA-SHAKE-128f / ML-KEM-768 + X25519",
         "Hash-based signatures at the lowest level, fast variant. Signatures are about 17 KB.",
         6, PartType.SLHDSA128F, PartType.SLHDSA128F, PartType.MLKEM768),
-    CURVE448("curve448", "Ed448 / X448",
-        "Compatibility. Strong classical key, but not safe against quantum computers.",
-        6, PartType.ED448, PartType.ED448, PartType.X448),
-    CURVE25519("curve25519", "Ed25519 / X25519",
-        "Compatibility. Small, fast classical key, but not safe against quantum computers.",
-        6, PartType.ED25519, PartType.ED25519, PartType.X25519),
-    V4_MLKEM768("v4-mlkem768", "Version 4: Ed25519 / ML-KEM-768 + X25519",
+    V4_MLKEM768("v4-mlkem768", "Version 4: NIST P-384 / ML-KEM-768 + X25519",
         "Compatibility. Older key format with post-quantum encryption. Its signatures are not quantum-safe.",
-        4, PartType.ED25519, PartType.ED25519, PartType.MLKEM768),
-    V4("v4", "Version 4: Ed25519 / X25519",
-        "Compatibility with older programs such as GnuPG. Not safe against quantum computers.",
-        4, PartType.ED25519, PartType.ED25519, PartType.X25519);
+        4, PartType.P384_SIGN, PartType.P384_SIGN, PartType.MLKEM768),
+    V4_P521("v4-p521", "Version 4: NIST P-521",
+        "Compatibility with older programs such as GnuPG. Not safe against quantum computers. NIST deprecates it from 2029.",
+        4, PartType.P521_SIGN, PartType.P521_SIGN, PartType.P521_ENCRYPT),
+    V4_P384("v4-p384", "Version 4: NIST P-384",
+        "Compatibility like P-521, one level lower but supported by more programs. Not safe against quantum computers.",
+        4, PartType.P384_SIGN, PartType.P384_SIGN, PartType.P384_ENCRYPT);
 
     /** What new keys are unless something else is chosen. */
     public static final KeyProfile DEFAULT = MLDSA87;
@@ -63,6 +63,9 @@ public enum KeyProfile {
     public static KeyProfile fromId(String id) {
         for (KeyProfile p : values()) {
             if (p.id.equalsIgnoreCase(id)) return p;
+        }
+        if (List.of("curve448", "curve25519", "v4").contains(id.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException(PartType.gone(id) + "Use mldsa87, or v4-p521 or v4-p384 for older programs.");
         }
         throw new IllegalArgumentException("Unknown key type: " + id);
     }

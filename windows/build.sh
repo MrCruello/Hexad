@@ -3,7 +3,7 @@
 # Needs a Linux JDK 21, Go, makensis, zip and x86_64-w64-mingw32-windres.
 set -eu
 cd "$(dirname "$0")"
-VERSION=1.1.0
+VERSION=1.1.1
 JDK=21.0.13.1_2
 SHA=bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2
 CACHE=${HEXAD_CACHE:-$HOME/.cache/hexad}

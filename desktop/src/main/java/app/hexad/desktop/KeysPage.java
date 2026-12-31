@@ -70,7 +70,8 @@ final class KeysPage extends JPanel implements MainWindow.Page {
             JPanel t = new JPanel(new GridLayout(2, 1));
             t.setOpaque(false);
             JLabel n = Ui.bold(k.name());
-            JLabel d = Ui.label((k.secret() ? "Your key, " : "") + k.shortId() + (k.status() == KeyInfo.Status.VALID
+            JLabel d = Ui.label((k.deprecated() ? k.secret() ? "Deprecated, your key, " : "Deprecated, " : k.secret() ? "Your key, " : "")
+                + k.shortId() + (k.status() == KeyInfo.Status.VALID
                 ? k.verified() ? ", verified" : ", not verified" : ", " + HexIcon.status(k)));
             n.setForeground(sel ? l.getSelectionForeground() : l.getForeground());
             d.setForeground(n.getForeground());
@@ -127,6 +128,7 @@ final class KeysPage extends JPanel implements MainWindow.Page {
             case INVALID -> detail.put(Ui.note(Ui.Tone.BAD, "Not usable", "This key has no usable self-signature."));
             default -> { }
         }
+        if (k.deprecated()) detail.put(Ui.note(Ui.Tone.WARN, "Deprecated", k.deprecation()));
         detail.put(Ui.bold("Fingerprint")).put(fingerprint(k.fingerprint()));
         if (k.verified()) {
             detail.put(Ui.row(Ui.label("You marked this fingerprint as verified."),

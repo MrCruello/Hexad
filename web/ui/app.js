@@ -10,27 +10,28 @@ const PROFILES = [
   ['mldsa65', 'ML-DSA-65 + Ed25519 / ML-KEM-768 + X25519', 'Widest post-quantum compatibility: every RFC 9980 program supports it. One security level lower.'],
   ['slhdsa128s', 'SLH-DSA-SHAKE-128s / ML-KEM-768 + X25519', 'Hash-based signatures at the lowest level, small variant. Signing is slow.'],
   ['slhdsa128f', 'SLH-DSA-SHAKE-128f / ML-KEM-768 + X25519', 'Hash-based signatures at the lowest level, fast variant. Signatures are about 17 KB.'],
-  ['curve448', 'Ed448 / X448', 'Compatibility. Strong classical key, but not safe against quantum computers.'],
-  ['curve25519', 'Ed25519 / X25519', 'Compatibility. Small, fast classical key, but not safe against quantum computers.'],
-  ['v4-mlkem768', 'Version 4: Ed25519 / ML-KEM-768 + X25519', 'Compatibility. Older key format with post-quantum encryption. Its signatures are not quantum-safe.'],
-  ['v4', 'Version 4: Ed25519 / X25519', 'Compatibility with older programs such as GnuPG. Not safe against quantum computers.'],
+  ['v4-mlkem768', 'Version 4: NIST P-384 / ML-KEM-768 + X25519', 'Compatibility. Older key format with post-quantum encryption. Its signatures are not quantum-safe.'],
+  ['v4-p521', 'Version 4: NIST P-521', 'Compatibility with older programs such as GnuPG. Not safe against quantum computers. NIST deprecates it from 2029.'],
+  ['v4-p384', 'Version 4: NIST P-384', 'Compatibility like P-521, one level lower but supported by more programs. Not safe against quantum computers.'],
 ];
 const DEFAULT_PROFILE = 'mldsa87';
-// What a subkey can be made of: id, name, whether it signs. The last list is what a version 4 key may contain.
+// What a subkey can be made of: id, name, whether it signs. The last lists are what a version 4 key may contain, and what only it may contain.
 const PARTS = [
   ['mlkem1024', 'ML-KEM-1024 + X448', false],
   ['mlkem768', 'ML-KEM-768 + X25519', false],
-  ['x448', 'X448', false],
-  ['x25519', 'X25519', false],
+  ['p521-encrypt', 'NIST P-521', false],
+  ['p384-encrypt', 'NIST P-384', false],
   ['mldsa87', 'ML-DSA-87 + Ed448', true],
   ['mldsa65', 'ML-DSA-65 + Ed25519', true],
   ['slhdsa256s', 'SLH-DSA-SHAKE-256s', true],
   ['slhdsa128s', 'SLH-DSA-SHAKE-128s', true],
   ['slhdsa128f', 'SLH-DSA-SHAKE-128f', true],
-  ['ed448', 'Ed448', true],
-  ['ed25519', 'Ed25519', true],
+  ['p521-sign', 'NIST P-521', true],
+  ['p384-sign', 'NIST P-384', true],
 ];
-const V4_PARTS = ['mlkem768', 'x25519', 'ed25519'];
+const V4_ONLY = ['p521-encrypt', 'p384-encrypt', 'p521-sign', 'p384-sign'];
+const V4_PARTS = ['mlkem768', ...V4_ONLY];
+const ADVICE = 'US agencies advised on 30 December 2026 to replace';
 const SIGNATURE = {
   VALID_VERIFIED: ['good', 'Valid signature from a verified key'],
   VALID_UNVERIFIED: ['warn', "Valid signature, but you have not verified this key's fingerprint"],
@@ -88,12 +89,17 @@ function hexIcon(level) {
 }
 const pqLevel = (k) => (k.postQuantumEncryption && k.postQuantumSigning ? 2 : k.postQuantumEncryption || k.postQuantumSigning ? 1 : 0);
 /** Signing strength is only known for keys whose signing part is usable; others are described by what they can do. */
-function pqText(k) {
+const pqText = (k) => strength(k) + (deprecated(k) ? ', deprecated' : '');
+function strength(k) {
   if (pqLevel(k) === 2) return 'Post-quantum';
   if (k.postQuantumEncryption) return 'Post-quantum encryption, classical signatures';
   if (k.postQuantumSigning) return 'Classical encryption, post-quantum signatures';
   return 'Classical';
 }
+const deprecated = (k) => k.deprecatedEncryption || k.deprecatedSigning;
+/** One word for lists, about encryption or about signing. */
+const label = (pq, old) => (pq ? (old ? 'post-quantum, deprecated' : 'post-quantum') : old ? 'deprecated' : 'classical');
+const signLabel = (k) => label(k.postQuantumSigning, k.deprecatedSigning);
 const statusText = (k) => ({ VALID: '', EXPIRED: 'Expired', REVOKED: 'Revoked', INVALID: 'Not usable' }[k.status]);
 
 const field = (label, input, hint) => h('label.field', null, label, input, hint && h('span.hint', null, hint));
@@ -268,10 +274,18 @@ function output(text, fileName) {
 function signerSelect(first) {
   const mine = state.keys.filter((k) => k.canSign);
   const select = h('select', null, first && h('option', { value: '' }, first),
-    mine.map((k) => h('option', { value: k.fingerprint }, `${nameOf(k)} (${k.fingerprint.slice(0, 8)}, ${k.postQuantumSigning ? 'post-quantum' : 'classical'})`)));
+    mine.map((k) => h('option', { value: k.fingerprint }, `${nameOf(k)} (${k.fingerprint.slice(0, 8)}, ${signLabel(k)})`)));
   const pass = passInput();
-  const passField = field('Passphrase of the signing key', pass);
-  const update = () => { passField.hidden = !(select.value && byId(select.value).passphraseProtected); };
+  const passOnly = field('Passphrase of the signing key', pass);
+  const old = h('div');
+  const passField = h('div.stack', null, old, passOnly);
+  const update = () => {
+    const k = select.value && byId(select.value);
+    passOnly.hidden = !(k && k.passphraseProtected);
+    old.replaceChildren(...(k && k.deprecatedSigning ? [note('warn', 'Deprecated', `This key signs with a deprecated algorithm. ${ADVICE} it quickly. Create a new key of the recommended type.`)] : []));
+    old.hidden = !old.firstChild;
+    passField.hidden = passOnly.hidden && old.hidden;
+  };
   select.addEventListener('change', update);
   update();
   return { select, pass, passField, mine };
@@ -282,7 +296,7 @@ function moreOptions(signer, encrypting) {
   const others = signer.mine.map((k) => {
     const pass = passInput();
     const passField = field(`Passphrase of ${nameOf(k)}`, pass);
-    const on = check(nameOf(k), { onchange: () => update() }, `${k.fingerprint.slice(0, 8)}, ${k.postQuantumSigning ? 'post-quantum' : 'classical'}`);
+    const on = check(nameOf(k), { onchange: () => update() }, `${k.fingerprint.slice(0, 8)}, ${signLabel(k)}`);
     return { k, pass, passField, on, el: h('div.stack', null, on.el, passField) };
   });
   const update = () => {
@@ -326,7 +340,7 @@ function encryptPage() {
   const to = new Set();
   const usable = () => state.keys.filter((k) => k.canEncrypt);
   const src = source({ label: 'Text to encrypt', placeholder: 'Write or paste text' });
-  const safety = h('div', { 'aria-live': 'polite' });
+  const safety = h('div.stack', { 'aria-live': 'polite' });
   const out = h('div.stack');
   const filter = h('input', { type: 'search', placeholder: 'Find a key', 'aria-label': 'Find a key', oninput: () => fill() });
   const list = h('ul.pick');
@@ -341,7 +355,7 @@ function encryptPage() {
       .map((k) => h('li.split', null, h('label', null,
         h('input', { type: 'checkbox', checked: to.has(k.fingerprint), onchange: (e) => { if (e.target.checked) to.add(k.fingerprint); else to.delete(k.fingerprint); judge(); } }),
         hexIcon(k.postQuantumEncryption ? 2 : 0),
-        h('span.who', null, nameOf(k), h('small', null, `${shortId(k)} · ${k.postQuantumEncryption ? 'post-quantum' : 'classical'}${k.verified ? '' : ' · fingerprint not verified'}`))),
+        h('span.who', null, nameOf(k), h('small', null, `${shortId(k)} · ${label(k.postQuantumEncryption, k.deprecatedEncryption)}${k.verified ? '' : ' · fingerprint not verified'}`))),
         h('button.btn.small', { type: 'button', 'aria-label': `Structure of ${nameOf(k)}`, onclick: () => structureOf(k) }, 'Structure'))));
   }
   /** Opens on top of the page, so nothing written here is lost. */
@@ -362,6 +376,7 @@ function encryptPage() {
       : s.weakRecipients.length
         ? note('warn', 'Not post-quantum', `These recipients have classical keys: ${s.weakRecipients.join(', ')}.`)
         : note('', 'Password added', 'Anyone who knows or guesses the password can open this, so its strength matters.'));
+    if (s.deprecatedRecipients.length) safety.append(note('warn', 'Deprecated', `Encryption to these keys relies on algorithms that US agencies advised on 30 December 2026 to replace quickly: ${s.deprecatedRecipients.join(', ')}. Ask for new keys.`));
   }
 
   const go = button('Encrypt', () => run(go, out, signer.select.value ? 'Signing and encrypting…' : 'Encrypting…', async () => {
@@ -438,7 +453,7 @@ function signatures(list, encrypted) {
   return list.map((s) => {
     const [kind, title] = SIGNATURE[s.status];
     const parts = [s.signerName, s.algorithm && `${s.algorithm}${s.postQuantum ? ', post-quantum' : ''}`, s.created && moment(s.created)].filter(Boolean).join(' · ');
-    return note(kind, title, s.detail ? `${parts}. ${s.detail}` : parts);
+    return note(s.deprecated && kind === 'good' ? 'warn' : kind, title, s.detail ? `${parts}. ${s.detail}` : parts);
   });
 }
 
@@ -549,7 +564,7 @@ function keysPage() {
   const list = groups.filter(([, ks]) => ks.length).map(([title, ks]) => h('section.keylist', null, h('h2', null, title), h('ul.items', null,
     ks.map((k) => h('li', null, h('button', {
       type: 'button', 'aria-current': k === selected ? 'true' : null, onclick: () => { state.selected = k.fingerprint; render(); },
-    }, hexIcon(k.status === 'VALID' ? pqLevel(k) : -1), h('span.who', null, nameOf(k), h('small', null, [shortId(k), statusText(k) || (k.verified ? 'Verified' : 'Not verified')].join(' · ')))))))));
+    }, hexIcon(k.status === 'VALID' ? pqLevel(k) : -1), h('span.who', null, nameOf(k), h('small', null, [shortId(k), statusText(k) || (k.verified ? 'Verified' : 'Not verified'), deprecated(k) && 'Deprecated'].filter(Boolean).join(' · ')))))))));
   return [
     head('Keys', button('New key', newKey, 'main'), button('Import', importDialog), state.keys.length > 0 && button('Back up all', backup)),
     h('div.stack', null,
@@ -572,6 +587,7 @@ function keyDetail(k) {
   return h('section.panel.stack', { 'aria-label': nameOf(k) },
     h('div.row', null, hexIcon(k.status === 'VALID' ? pqLevel(k) : -1), h('h2.who', null, nameOf(k))),
     status,
+    deprecated(k) && note('warn', 'Deprecated', `This key relies on an algorithm that ${ADVICE} quickly. Structure shows which part. ${k.secret ? 'Create a new key, send it to your contacts and keep this one to open old messages.' : 'Ask the owner for a new key.'}`),
     h('div.stack', null, h('h3', null, 'Fingerprint'), fingerprint(k.fingerprint),
       k.verified ? h('div.row', null, h('span', null, '✓ You marked this fingerprint as verified.'), !k.secret && button('Undo', act('setVerified', { fpr: k.fingerprint, on: false })))
         : h('div.row', null, h('span.hint.who', null, 'Compare every group with the owner, in person or by phone. Then:'), button('Mark as verified', act('setVerified', { fpr: k.fingerprint, on: true })))),
@@ -768,6 +784,7 @@ async function structureDialog(s, { forMessage = false, outside = false, choice 
   const part = (p, i) => h('li', null, h(`div.part${p.used ? '.used' : ''}`, null,
     h('div.row', null, h('strong', null, i ? 'Subkey' : 'Primary key'), h('span', null, `${p.algorithm}, ${p.size}`),
       badge(p.postQuantum ? 'good' : 'warn', p.postQuantum ? 'post-quantum' : 'classical'),
+      p.deprecated && badge('bad', 'deprecated'),
       p.status !== 'VALID' && badge('bad', lower(p.status)),
       p.used && badge('used', forMessage ? 'used for this message' : 'used for messages')),
     h('p.code', null, pretty(p.fingerprint)),
@@ -833,7 +850,7 @@ function namesDialog(k) {
 
 function subkeysDialog(k) {
   const add = (now, old) => {
-    const kind = h('select', null, PARTS.filter(([id]) => now.version === 6 || V4_PARTS.includes(id))
+    const kind = h('select', null, PARTS.filter(([id]) => (now.version === 6 ? !V4_ONLY.includes(id) : V4_PARTS.includes(id)))
       .map(([id, label, signs]) => h('option', { value: id }, `${label} (${signs ? 'signs' : 'encrypts'})`)));
     const e = expiryInput();
     return change(old ? 'Replace a subkey' : 'Add a subkey', now, h('div.stack', null,

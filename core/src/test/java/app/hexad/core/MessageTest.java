@@ -30,7 +30,7 @@ class MessageTest {
         ea = new Engine(a);
         eb = new Engine(b);
         alice = a.generate(KeyProfile.MLDSA65, "Alice", PA, null).fingerprint();
-        old = a.generate(KeyProfile.V4, "Alice old", PB, null).fingerprint();
+        old = a.generate(KeyProfile.V4_P384, "Alice old", PB, null).fingerprint();
         bob = b.generate(KeyProfile.MLDSA65, "Bob", PB, null).fingerprint();
         a.importKeys(in(b.exportPublic(bob)));
         b.importKeys(in(a.exportPublic(alice)));
@@ -114,7 +114,7 @@ class MessageTest {
         byte[] m = write(ea, "hi", new MessageOptions().to(bob).sign(alice, PA));
         assertEquals(List.of(OK), states(read(eb, m, "hi", PB, null).signatures()));
         // Bob passes the same signed content on to Carol.
-        String carol = b.generate(KeyProfile.CURVE25519, "Carol", null, null).fingerprint();
+        String carol = b.generate(KeyProfile.MLDSA65, "Carol", null, null).fingerprint();
         byte[] passedOn = Forward.to(b, m, PB, carol);
         Keyring c = new Keyring(new File(dirB, "carol"));
         c.importKeys(in(b.exportSecret(carol)));

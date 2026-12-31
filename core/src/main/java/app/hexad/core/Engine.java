@@ -76,11 +76,13 @@ public final class Engine {
     /** Says, before encrypting, whether the result would be post-quantum safe and who prevents it. */
     public Safety assess(List<String> recipients, boolean password) throws HexadException {
         List<String> weak = new ArrayList<>();
+        List<String> old = new ArrayList<>();
         for (String r : recipients) {
             KeyInfo k = ring.get(r);
             if (!k.postQuantumEncryption()) weak.add(k.name());
+            if (k.deprecatedEncryption()) old.add(k.name());
         }
-        return new Safety(!recipients.isEmpty() && weak.isEmpty() && !password, weak, password);
+        return new Safety(!recipients.isEmpty() && weak.isEmpty() && !password, weak, old, password);
     }
 
     /** The simple form: at most one password and one signer, and everything else as usual. */
@@ -713,7 +715,7 @@ public final class Engine {
             out.add(judge(s, k, w, () -> !w.unusable.contains(o) && o.verify(s)));
         }
         for (int i : stack) {
-            out.add(new SignatureResult(SignatureResult.Status.INVALID, null, "unknown signer", null, null, false,
+            out.add(new SignatureResult(SignatureResult.Status.INVALID, null, "unknown signer", null, null, false, false,
                 "The signature is missing."));
         }
         for (int i = 0; i < w.prefixed.size(); i++) {
@@ -744,7 +746,7 @@ public final class Engine {
             Set<String> ids = new LinkedHashSet<>();
             for (KeyIdentifier id : s.getKeyIdentifiers()) ids.add(id.toString());
             return new SignatureResult(SignatureResult.Status.UNKNOWN_KEY, null,
-                ids.isEmpty() ? "unknown signer" : "key " + ids.iterator().next(), made, alg, pq, null);
+                ids.isEmpty() ? "unknown signer" : "key " + ids.iterator().next(), made, alg, pq, false, null);
         }
         String fpr = Keyring.fpr(signer.cert);
         KeyInfo info = ring.info(signer.cert);
@@ -760,7 +762,12 @@ public final class Engine {
         if (st == SignatureResult.Status.VALID_UNVERIFIED && ring.isVerified(fpr)) {
             st = SignatureResult.Status.VALID_VERIFIED;
         }
-        return new SignatureResult(st, fpr, info.name(), made, alg, pq, detail[0]);
+        String old = st.isValid() ? Algorithms.deprecated(signer.key.getPGPPublicKey()) : null;
+        if (old != null) {
+            detail[0] = (detail[0] == null ? "" : detail[0] + " ") + old
+                + " is deprecated: US agencies advise replacing it quickly.";
+        }
+        return new SignatureResult(st, fpr, info.name(), made, alg, pq, old != null, detail[0]);
     }
 
     /** Rules applied to a signature that is already known to be mathematically correct. */

@@ -109,7 +109,7 @@ fun safety(k: KeyInfo) = when {
     k.postQuantumEncryption() -> "Post-quantum encryption, classical signatures"
     k.postQuantumSigning() -> "Classical encryption, post-quantum signatures"
     else -> "Classical"
-}
+} + if (k.deprecated()) ", deprecated" else ""
 
 /** Filled for post-quantum, half for partly, outline for classical, crossed when unusable. Always next to text. */
 @Composable

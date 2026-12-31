@@ -43,6 +43,7 @@ const MAX_DEPTH: usize = 16;
 pub struct Safety {
     pub post_quantum: bool,
     pub weak_recipients: Vec<String>,
+    pub deprecated_recipients: Vec<String>,
     pub password_used: bool,
 }
 
@@ -55,6 +56,7 @@ pub struct SignatureResult {
     pub created: Option<u64>,
     pub algorithm: Option<String>,
     pub post_quantum: bool,
+    pub deprecated: bool,
     pub detail: Option<String>,
 }
 
@@ -257,16 +259,20 @@ impl Keyring {
 
     /// Says, before encrypting, whether the result would be post-quantum safe and who prevents it.
     pub fn assess(&self, recipients: &[String], password: bool) -> Res<Safety> {
-        let mut weak = Vec::new();
+        let (mut weak, mut old) = (Vec::new(), Vec::new());
         for r in recipients {
             let k = self.info(r)?;
             if !k.post_quantum_encryption {
                 weak.push(k.name());
             }
+            if k.deprecated_encryption {
+                old.push(k.name());
+            }
         }
         Ok(Safety {
             post_quantum: !recipients.is_empty() && weak.is_empty() && !password,
             weak_recipients: weak,
+            deprecated_recipients: old,
             password_used: password,
         })
     }
@@ -761,6 +767,7 @@ impl Keyring {
             created: sig.created().map(policy::secs),
             algorithm: algorithm.map(policy::algorithm_name),
             post_quantum: algorithm.is_some_and(policy::is_pq_sig),
+            deprecated: false,
             detail: None,
         };
         let (Some((key, part)), Some(checked)) = (who, checked) else {
@@ -786,6 +793,15 @@ impl Keyring {
         };
         if r.status == SigStatus::ValidUnverified && self.verified.contains(&fpr) {
             r.status = SigStatus::ValidVerified;
+        }
+        let old = match part {
+            Part::Primary => policy::deprecated(&key.public.primary_key),
+            Part::Sub(i) => policy::deprecated(&key.public.public_subkeys[i].key),
+        };
+        if let (Some(old), SigStatus::ValidUnverified | SigStatus::ValidVerified) = (old, r.status) {
+            let before = r.detail.map(|d| d + " ").unwrap_or_default();
+            r.deprecated = true;
+            r.detail = Some(format!("{before}{old} is deprecated: US agencies advise replacing it quickly."));
         }
         r.signer_fingerprint = Some(fpr);
         r
@@ -958,7 +974,7 @@ mod tests {
     #[test]
     fn signatures_are_bound_to_their_recipients() {
         let mut r = Keyring::default();
-        let [alice, bob, carol] = ["Alice", "Bob", "Carol"].map(|n| r.generate("curve25519", n, "", None).unwrap().fingerprint);
+        let [alice, bob, carol] = ["Alice", "Bob", "Carol"].map(|n| r.generate("v4-p384", n, "", None).unwrap().fingerprint);
         let cert = |f: &str| &r.get(f).unwrap().public;
         let mut plain = MessageBuilder::from_bytes("", b"hi".to_vec());
         let signer = r.signing_key(&alice, "").unwrap();

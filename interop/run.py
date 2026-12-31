@@ -11,8 +11,10 @@ ENGINES = {
     "java": ["java", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Xshare:auto", "-jar", str(ROOT / "dist/hexad.jar")],
     "rust": [str(ROOT / "web/engine/target/debug/hexad-rs")],
 }
-PROFILES = ["max", "mldsa87", "slhdsa256s", "mldsa65", "slhdsa128s", "slhdsa128f", "curve448", "curve25519",
-            "v4-mlkem768", "v4"]
+PROFILES = ["max", "mldsa87", "slhdsa256s", "mldsa65", "slhdsa128s", "slhdsa128f", "v4-mlkem768", "v4-p521",
+            "v4-p384"]
+# Keys made by Hexad 1.1.0 of types that are no longer created.
+OLD = ["curve448", "curve25519", "v4-mlkem768", "v4"]
 TEXT = "Grüße, 世界\n- dash line\nFrom here  \n\nend"
 BODY = os.urandom(300_000)
 
@@ -89,12 +91,41 @@ def exchange(a, b, fa, d, tag):
     return n + 8
 
 
+def made(side, p, name, *args):
+    """A new key, or one of the saved old ones for "old TYPE"."""
+    if not p.startswith("old "):
+        return side("generate", p, name, *args).decode().split()[-1]
+    fpr = side("import", ROOT / f"interop/vectors/deprecated/hexad-{p[4:]}.asc").decode().split()[-1]
+    (side.dir / "secret-pass").write_text("pass")
+    side("passphrase", fpr, "--new-passphrase-file", side.dir / "secret-pass", key="correct horse")
+    side("add-name", fpr, name, "--main")
+    side("revoke-name", fpr, f"Old {p[4:]}")
+    if args:
+        side("expiry", fpr, args[1])
+    return fpr
+
+
+def refused(engine, _, d):
+    """No command creates what the agencies advise against."""
+    e = Side(engine, d)
+    for t in ("curve25519", "curve448", "v4"):
+        e("generate", t, "A", code=2)
+    for p in ("mldsa65", "v4-p384"):
+        fpr = e("generate", p, "A").decode().split()[-1]
+        for t in ("x25519", "x448", "ed25519", "ed448"):
+            e("add-subkey", fpr, t, code=2)
+        if p == "mldsa65":
+            e("add-subkey", fpr, "p521-sign", code=2)
+    return 12
+
+
 def profile(p, maker, d):
     other = "rust" if maker == "java" else "java"
     a, b = Side(maker, d), Side(other, d)
-    fpr = a("generate", p, f"Test {p} <t@example.org>").decode().split()[-1]
+    fpr = made(a, p, f"Test {p} <t@example.org>")
     a("export", fpr, "--out", d / "pub")
-    described([a, b], d / "pub")
+    if ("Deprecated: " in described([a, b], d / "pub")) != p.startswith("old "):
+        raise AssertionError("wrong deprecation")
     same(b("import", d / "pub").decode().split(), [fpr], "fingerprint")
     n = exchange(a, b, fpr, d, "x")
     # The other engine must also accept, unlock and use the same secret key.
@@ -132,13 +163,15 @@ def editing(p, maker, d):
         b("import", d / "sec")
         n += 1
 
-    fpr = a("generate", p, "First", "--expires", "2090-01-02").decode().split()[-1]
+    fpr = made(a, p, "First", "--expires", "2090-01-02")
+    version4 = "v4" in p
     body = d / "body"
     body.write_bytes(b"content")
     a("encrypt", body, "--to", fpr, "--sign", fpr, "--out", d / "early")
     share("expires 2090-01-02")
     a("add-name", fpr, "Second <s@example.org>", "--main")
-    share("Name: Second <s@example.org> (main)\nName: First\n")
+    between = f"Name: Old {p[4:]} (revoked)\n" if p.startswith("old ") else ""
+    share(f"Name: Second <s@example.org> (main)\n{between}Name: First\n")
     a("revoke-name", fpr, "First")
     share("Name: First (revoked)")
     a("expiry", fpr, "never")
@@ -149,7 +182,7 @@ def editing(p, maker, d):
     share("it was revoked (replaced)")
     a("expiry", fpr, "2092-03-04", "--subkey", new)
     share("expires 2092-03-04")
-    sig = "ed25519" if p.startswith("v4") else "ed448"
+    sig = "p521-sign" if version4 else "mldsa87"
     s2 = a("add-subkey", fpr, sig).decode().split()[-1]
     share("Confirmed by the signing part itself.")
     b("sign", body, "--sign", fpr, "--out", d / "sig")
@@ -161,12 +194,12 @@ def editing(p, maker, d):
     b("decrypt", d / "early", "--out", d / "o1")
     b("encrypt", body, "--to", fpr, "--sign", fpr, "--out", d / "late")
     a("decrypt", d / "late", "--out", d / "o2")
-    if p.startswith("v4"):
+    if version4:
         a("add-subkey", fpr, "mldsa65", code=2)
         b("add-subkey", fpr, "mlkem1024", code=2)
 
     # Certifying a key of the other side.
-    theirs = b("generate", "curve25519", "Friend").decode().split()[-1]
+    theirs = b("generate", "v4-p384", "Friend").decode().split()[-1]
     b("export", theirs, "--out", d / "friend")
     a("import", d / "friend")
     a("certify", theirs, "--sign", fpr)
@@ -196,7 +229,7 @@ def editing(p, maker, d):
 def options(maker, _, d):
     """The less common ways to write a message."""
     a, b = Side(maker, d), Side("rust" if maker == "java" else "java", d)
-    new, old = (a("generate", p, f"Alice {p}").decode().split()[-1] for p in ("mldsa65", "v4"))
+    new, old = (a("generate", p, f"Alice {p}").decode().split()[-1] for p in ("mldsa65", "v4-p384"))
     bob = b("generate", "max", "Bob").decode().split()[-1]
     for x, y, keys in ((a, b, (new, old)), (b, a, (bob,))):
         for k in keys:
@@ -254,7 +287,7 @@ def vectors(_, __, d):
     return n
 
 
-def gpg_v4(engine, _, d):
+def gpg_v4(engine, p, d):
     """A version 4 key made by Hexad, used by GnuPG."""
     e = Side(engine, d)
     gh = pathlib.Path(tempfile.mkdtemp(prefix="hxg"))
@@ -268,7 +301,7 @@ def gpg_v4(engine, _, d):
         return r.stdout
 
     try:
-        fpr = e("generate", "v4", "New <new@example.org>").decode().split()[-1]
+        fpr = e("generate", p, "New <new@example.org>").decode().split()[-1]
         e("add-name", fpr, "Other <other@example.org>", "--main")
         e("expiry", fpr, "2090-01-02")
         e("export", fpr, "--out", d / "pub")
@@ -379,16 +412,18 @@ def main():
                 d.mkdir()
                 jobs[ex.submit(f, x, y, d)] = name
 
-        for p in PROFILES:
+        for p in PROFILES + [f"old {t}" for t in OLD]:
             for maker in ENGINES:
                 start(f"{p}, made by {maker}", profile, p, maker)
-        for p in ("max", "mldsa65", "curve448", "v4"):
+        for p in ("max", "mldsa65", "v4-p521", "old curve448", "old v4"):
             for maker in ENGINES:
                 start(f"editing {p} with {maker}", editing, p, maker)
         for engine in ENGINES:
             for algo in ("rsa3072", "future-default"):
                 start(f"{engine} with gpg, {algo}", gpg_case, engine, algo)
-            start(f"{engine} with gpg, own v4 key", gpg_v4, engine, None)
+            for p in ("v4-p521", "v4-p384"):
+                start(f"{engine} with gpg, own {p} key", gpg_v4, engine, p)
+            start(f"deprecated types with {engine}", refused, engine, None)
             start(f"message options with {engine}", options, engine, None)
         start("descriptions of keys by others", vectors, None, None)
         bad = 0

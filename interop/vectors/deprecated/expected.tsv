@@ -1,0 +1,14 @@
+hexad-curve25519.asc	Ed25519 and X25519
+hexad-curve448.asc	Ed448 and X448
+hexad-v4.asc	Ed25519 and Curve25519
+hexad-v4-mlkem768.asc	Ed25519
+gpg-ed25519.asc	Ed25519 and Curve25519
+gpg-nistp256.asc	NIST P-256
+gpg-brainpoolP256r1.asc	Brainpool P256r1
+gpg-brainpoolP384r1.asc	Brainpool P384r1
+gpg-brainpoolP512r1.asc	Brainpool P512r1	refused by the browser engine
+gpg-secp256k1.asc	secp256k1
+gpg-nistp384.asc	-
+gpg-nistp521.asc	-
+gpg-rsa3072.asc	-
+gpg-dsa2048.asc	refused

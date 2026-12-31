@@ -6,7 +6,7 @@ use pgp::{
     composed::{SignedPublicKey, SignedPublicSubKey},
     crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm, public_key::PublicKeyAlgorithm as Pk},
     packet::{RevocationCode, Signature, SignatureType, SignatureVersion, SubpacketData},
-    types::{EcdhPublicParams, KeyDetails, KeyVersion, PublicParams, Tag, Timestamp},
+    types::{EcdhPublicParams, EddsaLegacyPublicParams, KeyDetails, KeyVersion, PublicParams, Tag, Timestamp},
 };
 
 pub const CLOCK_SKEW: u64 = 5 * 60;
@@ -80,6 +80,57 @@ fn ecdh_standard(p: &EcdhPublicParams) -> bool {
         _ => return false,
     };
     p.hash == hash && p.alg_sym == cipher
+}
+
+/// The name of what US agencies advised on 30 December 2026 to move away from, if `k` relies on it: DSA and prime-field
+/// curves other than P-384 and P-521. A curve combined with a post-quantum algorithm does not count, because the other
+/// half still protects. `Algorithms.java` has the same rule.
+pub fn deprecated(k: &impl KeyDetails) -> Option<String> {
+    let curve = |c: &ECCCurve| (!matches!(c, ECCCurve::P384 | ECCCurve::P521)).then(|| curve_name(c));
+    match (k.algorithm(), k.public_params()) {
+        (a @ (Pk::DSA | Pk::ElgamalEncrypt | Pk::Elgamal | Pk::X25519 | Pk::X448 | Pk::Ed25519 | Pk::Ed448), _) => {
+            Some(algorithm_name(a))
+        }
+        (_, PublicParams::ECDSA(p)) => curve(&p.curve()),
+        (_, PublicParams::ECDH(p)) => curve(&p.curve_params.curve()),
+        (_, PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Unsupported { curve: c, .. })) => curve(c),
+        (Pk::EdDSALegacy, _) => curve(&ECCCurve::Ed25519Legacy),
+        (a @ (Pk::ECDSA | Pk::ECDH), _) => Some(algorithm_name(a)),
+        _ => None,
+    }
+}
+
+/// `names` is not empty.
+pub fn deprecation(names: &[String], own: bool) -> String {
+    let all = match names {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    let what = if own {
+        "Create a new key, send it to your contacts and keep this one to open old messages."
+    } else {
+        "Ask the owner for a new key."
+    };
+    format!(
+        "Deprecated: this key relies on {all}. US agencies advised on 30 December 2026 to replace such algorithms \
+         quickly. {what}"
+    )
+}
+
+pub fn curve_name(c: &ECCCurve) -> String {
+    match c {
+        ECCCurve::P256 => "NIST P-256",
+        ECCCurve::P384 => "NIST P-384",
+        ECCCurve::P521 => "NIST P-521",
+        ECCCurve::BrainpoolP256r1 => "Brainpool P256r1",
+        ECCCurve::BrainpoolP384r1 => "Brainpool P384r1",
+        ECCCurve::BrainpoolP512r1 => "Brainpool P512r1",
+        ECCCurve::Curve25519Legacy => "Curve25519",
+        ECCCurve::Ed25519Legacy => "Ed25519",
+        ECCCurve::Secp256k1 => "secp256k1",
+        ECCCurve::Unknown(_) => return format!("curve {}", c.oid_str()),
+    }
+    .into()
 }
 
 /// Refuses algorithms and sizes too weak to rely on, and those that do not go with the key's version

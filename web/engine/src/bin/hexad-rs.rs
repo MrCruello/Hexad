@@ -80,7 +80,7 @@ fn describe(k: &KeyStructure) -> String {
     for (i, x) in k.parts.iter().enumerate() {
         writeln!(b, "{}{}", if i == 0 { "Primary key" } else { "Subkey" }, if x.used { " *" } else { "" }).unwrap();
         writeln!(b, "  {}", pretty(&x.fingerprint)).unwrap();
-        let pq = if x.post_quantum { "post-quantum" } else { "classical" };
+        let pq = if x.post_quantum { "post-quantum" } else { "classical" }.to_string() + if x.deprecated { ", deprecated" } else { "" };
         writeln!(b, "  {}, {}, {pq}, version {}", x.algorithm, x.size, x.version).unwrap();
         let end = x.expires.map_or("never expires".to_string(), |e| format!("expires {}", day(e)));
         writeln!(b, "  Created {}, {end}, {}", day(x.created), x.status.to_lowercase()).unwrap();

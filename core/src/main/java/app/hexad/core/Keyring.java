@@ -165,7 +165,10 @@ public final class Keyring {
             Algorithms.name(c.getPrimaryKey().getAlgorithm()), List.copyOf(subs), c.getPrimaryKey().getCreationTime(),
             expires, status, isSecret, locked, usable && !enc.isEmpty(), usable && isSecret && sign != null,
             !enc.isEmpty() && enc.stream().allMatch(k -> Algorithms.isPostQuantumKem(k.getAlgorithm())),
-            sign != null && Algorithms.isPostQuantumSignature(sign.getAlgorithm()), verified);
+            sign != null && Algorithms.isPostQuantumSignature(sign.getAlgorithm()),
+            enc.stream().anyMatch(k -> Algorithms.deprecated(k.getPGPPublicKey()) != null),
+            Algorithms.deprecated(c.getPrimaryKey().getPGPPublicKey()) != null
+                || sign != null && Algorithms.deprecated(sign.getPGPPublicKey()) != null, verified);
     }
 
     // ---- changing ------------------------------------------------------------------------------------------

@@ -31,6 +31,30 @@ class ConformanceTest {
         return out;
     }
 
+    /** Which algorithms count as deprecated. The browser engine reads the same list. */
+    @TestFactory List<DynamicTest> deprecated() throws Exception {
+        List<DynamicTest> out = new ArrayList<>();
+        for (String line : Files.readAllLines(VectorTest.DIR.resolve("deprecated/expected.tsv"))) {
+            String[] c = line.split("\t");
+            out.add(DynamicTest.dynamicTest(c[0], () -> assertEquals(c[1], reliesOn(VectorTest.DIR.resolve("deprecated").resolve(c[0])))));
+        }
+        // Every hybrid and hash-based key of RFC 9980 stands on its post-quantum half.
+        for (String f : List.of("a.3.2-transferable-public-key.asc", "a.5.2-transferable-public-key.asc",
+                "a.7.2-transferable-public-key.asc")) {
+            out.add(DynamicTest.dynamicTest(f, () -> assertEquals("-", reliesOn(VectorTest.DIR.resolve("rfc9980").resolve(f)))));
+        }
+        return out;
+    }
+
+    private String reliesOn(java.nio.file.Path file) throws Exception {
+        KeyStructure k = new Keyring(Files.createTempDirectory(tmp.toPath(), "k").toFile())
+            .inspect(new ByteArrayInputStream(Files.readAllBytes(file))).get(0);
+        if (!k.status().equals(KeyInfo.Status.VALID)) return "refused";
+        List<String> l = k.problems().stream().filter(p -> p.startsWith("Deprecated: ")).toList();
+        assertEquals(l.isEmpty(), k.parts().stream().noneMatch(p -> p.deprecated() && !p.postQuantum()));
+        return l.isEmpty() ? "-" : l.get(0).replaceAll(".*relies on (.*?)\\. US agencies.*", "$1");
+    }
+
     private String run(String op, byte[] data, byte[] second) throws Exception {
         Keyring ring = new Keyring(Files.createTempDirectory(tmp.toPath(), "k").toFile());
         Engine e = new Engine(ring);

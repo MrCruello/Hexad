@@ -238,7 +238,7 @@ final class ReadPage extends JPanel implements MainWindow.Page {
                 parts.add(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(s.created()));
             }
             Ui.Tone t = switch (s.status()) {
-                case VALID_VERIFIED -> Ui.Tone.GOOD;
+                case VALID_VERIFIED -> s.deprecated() ? Ui.Tone.WARN : Ui.Tone.GOOD;
                 case VALID_UNVERIFIED, UNKNOWN_KEY -> Ui.Tone.WARN;
                 default -> Ui.Tone.BAD;
             };

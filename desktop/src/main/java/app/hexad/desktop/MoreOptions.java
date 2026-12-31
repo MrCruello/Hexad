@@ -73,7 +73,7 @@ final class MoreOptions extends Ui.Column {
             if (first == null || k.fingerprint().equals(first.fingerprint())) continue;
             Other o = before.stream().filter(x -> x.key.fingerprint().equals(k.fingerprint())).findFirst().orElse(null);
             if (o == null) {
-                JCheckBox on = Ui.noHtml(new JCheckBox("Also sign as " + k.name()));
+                JCheckBox on = Ui.noHtml(new JCheckBox("Also sign as " + k.name() + (k.deprecatedSigning() ? " (deprecated)" : "")));
                 JPasswordField pass = Ui.secret();
                 JPanel field = Ui.field("Passphrase of " + k.name(), pass);
                 on.addActionListener(e -> { field.setVisible(on.isSelected() && k.passphraseProtected()); Ui.refresh(this); });

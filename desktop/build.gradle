@@ -25,7 +25,7 @@ test {
     systemProperty 'hexad.shots', System.getenv('HEXAD_SHOTS') ?: ''
 }
 
-def appVersion = '1.1.0'
+def appVersion = '1.1.1'
 
 // One runnable file. BouncyCastle is used through its lightweight API, not as a security provider,
 // so it can be repackaged without its signature.

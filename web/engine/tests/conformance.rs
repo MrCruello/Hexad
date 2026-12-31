@@ -69,3 +69,28 @@ fn every_case() {
     }
     assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// Which algorithms count as deprecated. The Java engine reads the same list.
+#[test]
+fn deprecated_algorithms() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../interop/vectors");
+    let relies_on = |file: &str| {
+        let k = Keyring::default().inspect_data(&std::fs::read(format!("{dir}/{file}")).unwrap()).unwrap().remove(0);
+        if k.status != "VALID" {
+            return "refused".to_string();
+        }
+        let found = k.problems.iter().find_map(|p| p.strip_prefix("Deprecated: this key relies on "));
+        assert_eq!(found.is_none(), k.parts.iter().all(|p| !p.deprecated));
+        found.map_or("-".into(), |p| p.split(". US agencies").next().unwrap().to_string())
+    };
+    for line in std::fs::read_to_string(format!("{dir}/deprecated/expected.tsv")).unwrap().lines() {
+        let c: Vec<&str> = line.split('\t').collect();
+        // The third column marks what the library behind this engine does not know.
+        let want = if c.len() > 2 { "refused" } else { c[1] };
+        assert_eq!(relies_on(&format!("deprecated/{}", c[0])), want, "{}", c[0]);
+    }
+    // Every hybrid and hash-based key of RFC 9980 stands on its post-quantum half.
+    for f in ["a.3.2", "a.5.2", "a.7.2"] {
+        assert_eq!(relies_on(&format!("rfc9980/{f}-transferable-public-key.asc")), "-", "{f}");
+    }
+}

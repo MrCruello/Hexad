@@ -1,7 +1,12 @@
 package app.hexad.core;
 
+import java.util.Collection;
+import java.util.List;
+
+import org.bouncycastle.bcpg.ECPublicBCPGKey;
 import org.bouncycastle.bcpg.PublicKeyAlgorithmTags;
 import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags;
+import org.bouncycastle.openpgp.PGPPublicKey;
 
 final class Algorithms implements PublicKeyAlgorithmTags {
     private Algorithms() { }
@@ -11,6 +16,32 @@ final class Algorithms implements PublicKeyAlgorithmTags {
     static boolean isPostQuantumSignature(int a) { return a >= MLDSA65_Ed25519 && a <= SLHDSA_SHAKE_256s; }
 
     static boolean isPostQuantum(int a) { return isPostQuantumKem(a) || isPostQuantumSignature(a); }
+
+    /**
+     * The name of what US agencies advised on 30 December 2026 to move away from, or null if {@code k} does not rely on
+     * it: DSA and prime-field curves other than P-384 and P-521. A curve combined with a post-quantum algorithm does not
+     * count, because the other half still protects. {@code policy.rs} has the same rule.
+     */
+    static String deprecated(PGPPublicKey k) {
+        switch (k.getAlgorithm()) {
+            case DSA: case ELGAMAL_ENCRYPT: case ELGAMAL_GENERAL:
+            case X25519: case X448: case Ed25519: case Ed448: return name(k.getAlgorithm());
+            case EDDSA_LEGACY: case ECDH: case ECDSA: break;
+            default: return null;
+        }
+        if (!(k.getPublicKeyPacket().getKey() instanceof ECPublicBCPGKey)) return name(k.getAlgorithm());
+        String c = curve(((ECPublicBCPGKey) k.getPublicKeyPacket().getKey()).getCurveOID().getId());
+        return c.equals("NIST P-384") || c.equals("NIST P-521") ? null : c;
+    }
+
+    /** {@code names} is not empty. */
+    static String deprecation(Collection<String> names, boolean own) {
+        List<String> l = List.copyOf(names);
+        String all = l.size() == 1 ? l.get(0) : String.join(", ", l.subList(0, l.size() - 1)) + " and " + l.get(l.size() - 1);
+        return "Deprecated: this key relies on " + all + ". US agencies advised on 30 December 2026 to replace such algorithms "
+            + "quickly. " + (own ? "Create a new key, send it to your contacts and keep this one to open old messages."
+                : "Ask the owner for a new key.");
+    }
 
     static String name(int a) {
         switch (a) {

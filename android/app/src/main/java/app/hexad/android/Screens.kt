@@ -154,10 +154,11 @@ private fun SignerChoice(model: Model, w: Work, optional: Boolean) {
     Column {
         if (optional) Choice("Do not sign", null, w.signer == null) { w.signer = null }
         mine.forEach { k ->
-            Choice(k.name(), "${k.shortId()}, ${if (k.postQuantumSigning()) "post-quantum" else "classical"}",
+            Choice(k.name(), "${k.shortId()}, ${k.signingLabel()}",
                 w.signer == k.fingerprint()) { w.signer = k.fingerprint() }
         }
     }
+    model.key(w.signer)?.signingWarning()?.let { Note(Tone.WARN, "Deprecated", it) }
     if (model.key(w.signer)?.passphraseProtected() == true) {
         Secret("Passphrase of the signing key", w.signerPass) { w.signerPass = it }
     }
@@ -191,7 +192,7 @@ fun EncryptPage(model: Model) = Sheet("Encrypt", Page.ENCRYPT) {
             val words = k.userIds().joinToString(" ") + k.fingerprint()
             if (on || words.contains(filter, ignoreCase = true)) Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Tick(k.name(), on, "${k.shortId()}, ${if (k.postQuantumEncryption()) "post-quantum" else "classical"}" +
+                    Tick(k.name(), on, "${k.shortId()}, ${k.encryptionLabel()}" +
                         if (k.verified()) "" else ", fingerprint not verified") {
                         if (it) model.recipients.add(k.fingerprint()) else model.recipients.remove(k.fingerprint())
                     }
@@ -220,6 +221,7 @@ fun EncryptPage(model: Model) = Sheet("Encrypt", Page.ENCRYPT) {
                 "These recipients have classical keys: ${s.weakRecipients().joinToString()}.")
             else -> Note(Tone.PLAIN, "Password added", "Anyone who knows or guesses the password can open this, so its strength matters.")
         }
+        s?.warning()?.let { Note(Tone.WARN, "Deprecated", it) }
     }
     SignerChoice(model, w, true)
     if (w.useFiles) Tick("Save files as text", model.armor, "Larger, but survives being pasted into a message.") { model.armor = it }
@@ -278,7 +280,7 @@ fun Signatures(l: List<SignatureResult>, encrypted: Boolean) {
         else "Nothing shows who wrote this.")
     l.forEach { s ->
         val tone = when (s.status()) {
-            SignatureResult.Status.VALID_VERIFIED -> Tone.GOOD
+            SignatureResult.Status.VALID_VERIFIED -> if (s.deprecated()) Tone.WARN else Tone.GOOD
             SignatureResult.Status.VALID_UNVERIFIED, SignatureResult.Status.UNKNOWN_KEY -> Tone.WARN
             else -> Tone.BAD
         }
@@ -318,7 +320,7 @@ fun KeysPage(model: Model) = Sheet("Keys", Page.KEYS) {
                     Hex(level(k))
                     Column {
                         Text(k.name(), fontWeight = FontWeight.Medium)
-                        Hint("${k.shortId()}, " + (state(k) ?: if (k.verified()) "verified" else "not verified"))
+                        Hint("${k.shortId()}, " + (state(k) ?: if (k.verified()) "verified" else "not verified") + if (k.deprecated()) ", deprecated" else "")
                     }
                 }
                 HorizontalDivider()
@@ -459,6 +461,7 @@ fun KeyPage(model: Model, k: KeyInfo) = Sheet(k.name(), k.fingerprint()) {
             Hex(level(k)); Text(safety(k))
         }
     }
+    k.deprecation()?.let { Note(Tone.WARN, "Deprecated", it) }
     Heading("Fingerprint")
     Fingerprint(k.fingerprint())
     fun verified(on: Boolean) { scope.launch { model.attempt { model.ring.setVerified(k.fingerprint(), on) }?.let { model.message = it } } }
